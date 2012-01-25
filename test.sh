@@ -298,6 +298,31 @@ debugfs -w -R 'ssv feature_incompat 4' "$test_img" 2>/dev/null
 if ./genext2fs -x "$test_img" "$test_dir/recovery.img" 2>/dev/null; then exit 1; fi
 gen_cleanup
 
+echo "Testing resize reservations"
+gen_setup
+mkdir "$test_dir/tree"
+echo preserved > "$test_dir/tree/file"
+for blocksz in 1024 2048 4096; do
+	./genext2fs -B "$blocksz" -b 20000 -R 8 -j -F -f -d "$test_dir/tree" "$test_img"
+	e2fsck -fn "$test_img"
+	dumpe2fs -h "$test_img" 2>/dev/null | grep -q '^Reserved GDT blocks: *8$'
+	./genext2fs -x "$test_img" "$test_dir/reloaded.img"
+	e2fsck -fn "$test_dir/reloaded.img"
+	if command -v resize2fs >/dev/null 2>&1; then
+		resize2fs "$test_img" 300000
+		e2fsck -fn "$test_img"
+		[ "$(debugfs -R 'cat /file' "$test_img" 2>/dev/null)" = preserved ]
+	else
+		echo 'SKIP growth test (resize2fs not found)'
+	fi
+	# Maximum reservation exercises the wraparound of GDT pointer indices.
+	./genext2fs -B "$blocksz" -R "$((blocksz / 4))" -m 0 -f -v "$test_img" > "$test_dir/verbose"
+	e2fsck -fn "$test_img"
+done
+if ./genext2fs -B 1024 -R 257 "$test_img" 2>/dev/null; then exit 1; fi
+if ./genext2fs -R 0 "$test_img" 2>/dev/null; then exit 1; fi
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"

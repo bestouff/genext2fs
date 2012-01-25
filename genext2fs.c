@@ -277,6 +277,7 @@ static uint32 fixed_uid, fixed_gid;
 #define EXT2_ACL_DATA_INO    4     // ACL inode
 #define EXT2_BOOT_LOADER_INO 5     // Boot loader inode
 #define EXT2_UNDEL_DIR_INO   6     // Undelete directory inode
+#define EXT2_RESIZE_INO      7     // Reserved group descriptors inode
 #define EXT3_JOURNAL_INO     8     // Journal inode
 #define EXT2_FIRST_INO       11    // First non reserved inode
 
@@ -607,7 +608,7 @@ is_blk_empty(uint8 *b)
 	udecl32(s_algorithm_usage_bitmap) /* For compression */ \
 	udecl8(s_prealloc_blocks) \
 	udecl8(s_prealloc_dir_blocks) \
-	udecl16(s_padding1) \
+	udecl16(s_reserved_gdt_blocks) /* GDT blocks reserved per backup group */ \
 	utdecl8(s_journal_uuid,16) \
 	udecl32(s_journal_inum) \
 	udecl32(s_journal_dev) \
@@ -628,6 +629,7 @@ is_blk_empty(uint8 *b)
 #define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
 #define EXT2_FEATURE_INCOMPAT_FILETYPE		0x0002
 #define EXT3_FEATURE_COMPAT_HAS_JOURNAL		0x0004
+#define EXT2_FEATURE_COMPAT_RESIZE_INODE		0x0010
 
 // extended attributes on-disk structures
 
@@ -3860,10 +3862,61 @@ create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
 	fs->sb->s_feature_compat |= EXT3_FEATURE_COMPAT_HAS_JOURNAL;
 }
 
+static void
+create_resize_inode(filesystem *fs, uint32 timestamp)
+{
+	uint32 groups = GRP_NBGROUPS(fs);
+	uint32 gdsz = rndup(groups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
+	uint32 indirect = alloc_blk(fs, EXT2_RESIZE_INO);
+	uint32 i, group, allocated_blocks = 1;
+	blkmap_info *dmi;
+	uint32 *dindir = get_blkmap(fs, indirect, &dmi);
+	nod_info *ni;
+	inode *node;
+	unsigned long long size;
+
+	memset(dindir, 0, BLOCKSIZE);
+	for(i = 0; i < fs->sb->s_reserved_gdt_blocks; i++) {
+		uint32 primary = fs->sb->s_first_data_block + 1 + gdsz + i;
+		uint32 backup_index = 0;
+		blkmap_info *bmi;
+		uint32 *backups = get_blkmap(fs, primary, &bmi);
+		memset(backups, 0, BLOCKSIZE);
+		/* GDT growth rotates through the double-indirect block. */
+		dindir[(gdsz + i) % ADDR_PER_BLOCK] = primary;
+		allocated_blocks++;
+		for(group = 1; group < groups; group++) {
+			if(!group_has_super(group)) continue;
+			if(backup_index == ADDR_PER_BLOCK)
+				error_msg_and_die("too many GDT backups for the resize inode");
+			backups[backup_index++] = primary + group * fs->sb->s_blocks_per_group;
+			allocated_blocks++;
+		}
+		put_blkmap(bmi);
+	}
+	put_blkmap(dmi);
+
+	node = get_nod(fs, EXT2_RESIZE_INO, &ni);
+	node->i_mode = FM_IFREG | 0600;
+	node->i_links_count = 1;
+	node->i_block[EXT2_DIND_BLOCK] = indirect;
+	node->i_blocks = allocated_blocks * INOBLK;
+	/* The sparse inode covers the entire double-indirect address range. */
+	size = ((unsigned long long)ADDR_PER_BLOCK * ADDR_PER_BLOCK +
+		ADDR_PER_BLOCK + EXT2_IND_BLOCK) * BLOCKSIZE;
+	node->i_size = size;
+	node->i_dir_acl = size >> 32;
+	if(size > 0x7fffffffU)
+		fs->sb->s_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
+	node->i_atime = node->i_ctime = node->i_mtime = timestamp;
+	put_nod(ni);
+	fs->sb->s_feature_compat |= EXT2_FEATURE_COMPAT_RESIZE_INODE;
+}
+
 // initialize an empty filesystem
 static filesystem *
 init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
-	uint32 fs_timestamp, uint32 creator_os, int swapit, char *fname)
+	uint32 fs_timestamp, uint32 creator_os, int swapit, char *fname, uint32 resize_blocks)
 {
 	uint32 i;
 	filesystem *fs;
@@ -3921,9 +3974,11 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 		{
 			uint32 grp_overhead = 2 /*bbm,ibm*/ + itblsz;
 			if(group_has_super(i))
-				grp_overhead += 1 /*sb*/ + gdsz;
+				grp_overhead += 1 /*sb*/ + gdsz + resize_blocks;
 			total_overhead += grp_overhead;
 		}
+		if(total_overhead + first_block >= (uint32)nbblocks)
+			error_msg_and_die("too much metadata: use fewer inodes or more blocks");
 		free_blocks = nbblocks - total_overhead - first_block;
 	}
 
@@ -3960,6 +4015,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	fs->sb->s_first_ino = EXT2_GOOD_OLD_FIRST_INO;
 	fs->sb->s_inode_size = EXT2_GOOD_OLD_INODE_SIZE;
 	fs->sb->s_feature_ro_compat = EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER;
+	fs->sb->s_reserved_gdt_blocks = resize_blocks;
 
 	set_file_size(fs);
 
@@ -3974,8 +4030,8 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 
 		if(has_super)
 		{
-			bbmpos = group_start + 1 + gdsz;
-			grp_overhead += 1 + gdsz;
+			bbmpos = group_start + 1 + gdsz + resize_blocks;
+			grp_overhead += 1 + gdsz + resize_blocks;
 		}
 		else
 			bbmpos = group_start;
@@ -4009,7 +4065,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	for(i = 0; i<nbgroups;i++) {
 		uint32 grp_overhead = 2 + itblsz;
 		if(group_has_super(i))
-			grp_overhead += 1 + gdsz;
+			grp_overhead += 1 + gdsz + resize_blocks;
 
 		/* Block bitmap */
 		gd = get_gd(fs, i, &gi);
@@ -4090,6 +4146,8 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 
 	// options for me
 	fs->holes = holes;
+	if(resize_blocks)
+		create_resize_inode(fs, fs_timestamp);
 	
 	return fs;
 }
@@ -4134,7 +4192,8 @@ load_fs(FILE *fh, int swapit, char *fname)
 		if (fs->sb->s_inode_size != EXT2_GOOD_OLD_INODE_SIZE)
 			error_msg_and_die("inode size incompatible");
 		if (fs->sb->s_feature_compat
-		    & ~(EXT2_FEATURE_COMPAT_EXT_ATTR | EXT3_FEATURE_COMPAT_HAS_JOURNAL))
+		    & ~(EXT2_FEATURE_COMPAT_EXT_ATTR | EXT3_FEATURE_COMPAT_HAS_JOURNAL |
+			EXT2_FEATURE_COMPAT_RESIZE_INODE))
 			error_msg_and_die("Unsupported compat features");
 		if (fs->sb->s_feature_incompat & ~EXT2_FEATURE_INCOMPAT_FILETYPE)
 			error_msg_and_die("Unsupported incompat features");
@@ -4379,6 +4438,12 @@ print_inode(filesystem *fs, uint32 nod)
 		case EXT2_UNDEL_DIR_INO:
 			s = "undelete directory";
 			break;
+		case EXT2_RESIZE_INO:
+			s = "resize inode";
+			break;
+		case EXT3_JOURNAL_INO:
+			s = "journal";
+			break;
 		default:
 			s = (nod >= EXT2_FIRST_INO) ? "normal" : "unknown reserved"; 
 	}
@@ -4393,6 +4458,10 @@ print_inode(filesystem *fs, uint32 nod)
 	make_perms(node->i_mode, perms);
 	printf("%s,  size: %d byte%s (%d block%s)\n", perms,
 	       plural(node->i_size), plural(node->i_blocks / INOBLK));
+	if(nod == EXT2_RESIZE_INO && (fs->sb->s_feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE)) {
+		printf("reserves %u GDT blocks per superblock group\n", fs->sb->s_reserved_gdt_blocks);
+		goto out;
+	}
 	switch(node->i_mode & FM_IFMT)
 	{
 		case FM_IFSOCK:
@@ -4684,6 +4753,7 @@ showhelp(void)
 	"  -F, --filetype                    Store file types in directory entries.\n"
 	"  -j, --journal                     Create an internal ext3 journal.\n"
 	"  -J, --journal-blocks <blocks>     Set journal size (implies -j).\n"
+	"  -R, --resize-reserve <blocks>     Reserve GDT blocks per superblock group for growth.\n"
 	"  -h, --help\n"
 	"  -V, --version\n"
 	"  -v, --verbose\n\n"
@@ -4753,6 +4823,7 @@ main(int argc, char **argv)
 	int filetype = 0;
 	int journal_requested = 0;
 	uint32 journal_blocks = 0;
+	uint32 resize_blocks = 0;
 	uint16 endian = 1;
 	int bigendian = !*(char*)&endian;
 	char *volumelabel = NULL;
@@ -4791,6 +4862,7 @@ main(int argc, char **argv)
 	  { "filetype",		no_argument,		NULL, 'F' },
 	  { "journal",		no_argument,		NULL, 'j' },
 	  { "journal-blocks",	required_argument,	NULL, 'J' },
+	  { "resize-reserve",	required_argument,	NULL, 'R' },
 	  { "help",		no_argument,		NULL, 'h' },
 	  { "version",		no_argument,		NULL, 'V' },
 	  { "verbose",		no_argument,		NULL, 'v' },
@@ -4799,11 +4871,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:zfqUPXFjhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:zfqUPXFjhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:zfqUPXFjhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:zfqUPXFjhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -4903,6 +4975,11 @@ main(int argc, char **argv)
 					error_msg_and_die("journal must contain at least 1024 blocks");
 				journal_requested = 1;
 				break;
+			case 'R':
+				resize_blocks = parse_number(optarg, "--resize-reserve", 1024);
+				if(!resize_blocks)
+					error_msg_and_die("resize reservation must be greater than zero");
+				break;
 			case 'h':
 				showhelp();
 				exit(0);
@@ -4934,6 +5011,10 @@ main(int argc, char **argv)
 		error_msg_and_die("--extra-blocks requires automatic sizing (no -x or positive -b)");
 	if(journal_requested && fsin)
 		error_msg_and_die("create a journal on a new image, without -x");
+	if(resize_blocks && fsin)
+		error_msg_and_die("reserve resize metadata on a new image, without -x");
+	if(resize_blocks > ADDR_PER_BLOCK)
+		error_msg_and_die("resize reservation exceeds %lu blocks for this block size", (unsigned long)ADDR_PER_BLOCK);
 	if(journal_blocks > 0x7fffffffU / BLOCKSIZE)
 		error_msg_and_die("journal size must be less than 2 GiB");
 
@@ -4970,6 +5051,8 @@ main(int argc, char **argv)
 			stats_entry(&stats, "lost+found", 0);
 		populate_fs(NULL, layers, nlayers, squash_uids, squash_perms, copy_xattrs, fs_timestamp, &stats);
 		stats_finish(&stats);
+		if(resize_blocks)
+			stats.nblocks++; /* resize inode's double-indirect block */
 		if(journal_requested) {
 			if(!journal_blocks)
 				journal_blocks = default_journal_blocks(nbblocks > 0 ? (unsigned long)nbblocks : stats.nblocks);
@@ -5045,7 +5128,7 @@ main(int argc, char **argv)
 					{
 						total_overhead += 2 /*bbm,ibm*/ + itblsz;
 						if(group_has_super(g))
-							total_overhead += 1 /*sb*/ + gdsz;
+							total_overhead += 1 /*sb*/ + gdsz + resize_blocks;
 					}
 				nbblocks = first_block + data_blocks + total_overhead;
 				}
@@ -5100,7 +5183,7 @@ main(int argc, char **argv)
 				{
 					total_overhead += 2 /*bbm,ibm*/ + itblsz;
 					if(group_has_super(g))
-						total_overhead += 1 /*sb*/ + gdsz;
+						total_overhead += 1 /*sb*/ + gdsz + resize_blocks;
 				}
 				minimum_blocks = first_block + data_blocks + total_overhead;
 			}
@@ -5133,7 +5216,7 @@ main(int argc, char **argv)
 			}
 		}
 		fs = init_fs(nbblocks, nbinodes, nbresrvd, holes,
-			     fs_timestamp, creator_os, bigendian, fsout);
+			     fs_timestamp, creator_os, bigendian, fsout, resize_blocks);
 		if(journal_blocks)
 			create_journal(fs, journal_blocks, fs_timestamp);
 		fs_upgrade_rev1_largefile(fs);

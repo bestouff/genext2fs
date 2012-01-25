@@ -158,6 +158,14 @@ and fit within half the image. Journal blocks are allocated even with \fB-z\fP.
 Clean journaled images can be used with \fB-x\fP; images requiring journal
 recovery must first be recovered with e2fsck.
 .TP
+.BI "\-R, \-\-resize\-reserve blocks"
+Reserve this many group-descriptor-table blocks in each group containing a
+superblock, and create the resize inode. This prepares a new image for future
+growth with resize2fs, including online growth where supported by the kernel.
+The count must be between 1 and block-size/4. It is not a target image size.
+Automatic sizing includes the reserved metadata. Cannot be combined with
+\fB-x\fP; existing resize reservations are preserved when loading an image.
+.TP
 .BI "\-v, \-\-verbose"
 Print resulting filesystem structure.
 .TP

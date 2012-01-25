@@ -119,6 +119,13 @@ Add free space to an automatically sized image, for example `-r 100` or
 Use `-N` or `-i` for additional inodes. Cannot be combined with `-x` or
 a positive `-b`.
 
+**-R, --resize-reserve blocks**
+
+Reserve GDT blocks and create the resize inode to prepare a new image for
+future growth with `resize2fs`, including online growth where the kernel
+supports it. The count is per superblock-bearing group, not a target size,
+and ranges from 1 to block-size/4. Automatic sizing includes the reservation.
+
 **-j, --journal** / **-J, --journal-blocks blocks**
 
 Create an ext3 image with an internal journal. `-j` chooses a size;
