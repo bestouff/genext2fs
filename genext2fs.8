@@ -146,6 +146,18 @@ readdir() to return meaningful d_type values. With \fB-x\fP, convert existing
 directory entries too. Starting images that already use filetype retain it
 without this option. New images omit the feature by default.
 .TP
+.BI "\-j, \-\-journal"
+Create an internal ext3 journal. Select a default of 1024 through 32768
+filesystem blocks according to image size. Automatic image sizing includes
+the journal and its indirect blocks. Cannot be combined with \fB-x\fP.
+.TP
+.BI "\-J, \-\-journal\-blocks blocks"
+Create a journal with this many filesystem blocks (implies \fB-j\fP).
+The journal must contain at least 1024 blocks, occupy less than 2 GiB,
+and fit within half the image. Journal blocks are allocated even with \fB-z\fP.
+Clean journaled images can be used with \fB-x\fP; images requiring journal
+recovery must first be recovered with e2fsck.
+.TP
 .BI "\-v, \-\-verbose"
 Print resulting filesystem structure.
 .TP

@@ -119,6 +119,14 @@ Add free space to an automatically sized image, for example `-r 100` or
 Use `-N` or `-i` for additional inodes. Cannot be combined with `-x` or
 a positive `-b`.
 
+**-j, --journal** / **-J, --journal-blocks blocks**
+
+Create an ext3 image with an internal journal. `-j` chooses a size;
+`-J` specifies it in filesystem blocks. Automatic sizing accounts for
+the journal. At least 1024 journal blocks are required, with a size below
+2 GiB and at most half the image. Journal creation requires a new image;
+clean journaled images can subsequently be loaded with `-x`.
+
 **-F, --filetype**
 
 Store file types in directory entries so `readdir()` can return `d_type`.

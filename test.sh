@@ -277,6 +277,27 @@ for blocksz in 1024 2048 4096; do
 done
 gen_cleanup
 
+echo "Testing internal journals"
+gen_setup
+for blocksz in 1024 2048 4096; do
+	for journal in default explicit; do
+		if [ "$journal" = default ]; then set -- -j; else set -- -J 2048; fi
+		./genext2fs -B "$blocksz" -z -f -F "$@" "$test_img"
+		e2fsck -fn "$test_img"
+		dumpe2fs -h "$test_img" 2>/dev/null | grep -q '^Filesystem features:.*has_journal'
+		debugfs -R 'stat <8>' "$test_img" 2>/dev/null | grep -q 'Type: regular'
+		./genext2fs -x "$test_img" "$test_dir/reloaded.img"
+		e2fsck -fn "$test_dir/reloaded.img"
+	done
+done
+for blocks in 0 1023 999999999; do
+	if ./genext2fs -J "$blocks" "$test_img" 2>/dev/null; then exit 1; fi
+done
+if ./genext2fs -j -b 100 "$test_img" 2>/dev/null; then exit 1; fi
+debugfs -w -R 'ssv feature_incompat 4' "$test_img" 2>/dev/null
+if ./genext2fs -x "$test_img" "$test_dir/recovery.img" 2>/dev/null; then exit 1; fi
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"

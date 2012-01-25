@@ -277,6 +277,7 @@ static uint32 fixed_uid, fixed_gid;
 #define EXT2_ACL_DATA_INO    4     // ACL inode
 #define EXT2_BOOT_LOADER_INO 5     // Boot loader inode
 #define EXT2_UNDEL_DIR_INO   6     // Undelete directory inode
+#define EXT3_JOURNAL_INO     8     // Journal inode
 #define EXT2_FIRST_INO       11    // First non reserved inode
 
 // magic number for ext2
@@ -603,7 +604,22 @@ is_blk_empty(uint8 *b)
 	utdecl8(s_uuid,16)		/* 128-bit uuid for volume */	\
 	utdecl8(s_volume_name,16) 	/* volume name */		\
 	utdecl8(s_last_mounted,64) 	/* directory where last mounted */ \
-	udecl32(s_algorithm_usage_bitmap) /* For compression */
+	udecl32(s_algorithm_usage_bitmap) /* For compression */ \
+	udecl8(s_prealloc_blocks) \
+	udecl8(s_prealloc_dir_blocks) \
+	udecl16(s_padding1) \
+	utdecl8(s_journal_uuid,16) \
+	udecl32(s_journal_inum) \
+	udecl32(s_journal_dev) \
+	udecl32(s_last_orphan) \
+	utdecl32(s_hash_seed,4) \
+	udecl8(s_def_hash_version) \
+	udecl8(s_jnl_backup_type) \
+	udecl16(s_reserved_word_pad) \
+	udecl32(s_default_mount_opts) \
+	udecl32(s_first_meta_bg) \
+	udecl32(s_mkfs_time) \
+	utdecl32(s_jnl_blocks,17)       /* Backup of journal block pointers and size */
 
 #define EXT2_GOOD_OLD_FIRST_INO	11
 #define EXT2_GOOD_OLD_INODE_SIZE 128
@@ -611,6 +627,7 @@ is_blk_empty(uint8 *b)
 #define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	0x0002
 #define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
 #define EXT2_FEATURE_INCOMPAT_FILETYPE		0x0002
+#define EXT3_FEATURE_COMPAT_HAS_JOURNAL		0x0004
 
 // extended attributes on-disk structures
 
@@ -701,7 +718,7 @@ struct ext2_xattr_entry {
 typedef struct
 {
 	superblock_decl
-	uint32 s_reserved[205];       // Reserved
+	uint32 s_reserved[172];       // Reserved
 } superblock;
 
 typedef struct
@@ -722,6 +739,17 @@ typedef struct
 } directory;
 
 typedef uint8 *block;
+
+/* JBD superblocks use big-endian words, unlike the ext2 metadata. */
+typedef struct {
+	uint32 magic, blocktype, header_sequence;
+	uint32 blocksize, maxlen, first;
+	uint32 sequence, start, error;
+	uint32 feature_compat, feature_incompat, feature_ro_compat;
+	uint8 uuid[16];
+	uint32 nr_users;
+	uint32 reserved[239];
+} journal_superblock;
 
 /* blockwalker fields:
    The blockwalker is used to access all the blocks of a file (including
@@ -3775,6 +3803,63 @@ set_file_size(filesystem *fs)
 		perror_msg_and_die("set_file_size: ftruncate");
 }
 
+static uint32
+default_journal_blocks(unsigned long blocks)
+{
+	if(blocks < 32768) return 1024;
+	if(blocks < 256 * 1024) return 4096;
+	if(blocks < 512 * 1024) return 8192;
+	if(blocks < 1024 * 1024) return 16384;
+	return 32768;
+}
+
+static void
+create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
+{
+	uint8 *buffer = get_workblk();
+	journal_superblock *journal = (journal_superblock *)buffer;
+	inode_pos ipos;
+	nod_info *ni;
+	inode *node;
+	uint32 i;
+	int holes = fs->holes;
+
+	/* Journal blocks must be allocated even with -z. */
+	fs->holes = 0;
+	memset(buffer, 0, BLOCKSIZE);
+#define JOURNAL_WORD(value) (fs->swapit ? (uint32)(value) : swab32(value))
+	journal->magic = JOURNAL_WORD(0xc03b3998U);
+	journal->blocktype = JOURNAL_WORD(4); /* JBD superblock version 2 */
+	journal->blocksize = JOURNAL_WORD(BLOCKSIZE);
+	journal->maxlen = JOURNAL_WORD(blocks);
+	journal->first = JOURNAL_WORD(1);
+	journal->sequence = JOURNAL_WORD(1);
+	journal->nr_users = JOURNAL_WORD(1);
+#undef JOURNAL_WORD
+	memcpy(journal->uuid, fs->sb->s_uuid, sizeof(journal->uuid));
+	inode_pos_init(fs, &ipos, EXT3_JOURNAL_INO, INODE_POS_EXTEND, NULL);
+	extend_inode_blk(fs, &ipos, buffer, 1);
+	memset(buffer, 0, BLOCKSIZE);
+	for(i = 1; i < blocks; i++)
+		extend_inode_blk(fs, &ipos, buffer, 1);
+	inode_pos_finish(fs, &ipos);
+	free_workblk(buffer);
+	fs->holes = holes;
+
+	node = get_nod(fs, EXT3_JOURNAL_INO, &ni);
+	node->i_size = blocks * BLOCKSIZE;
+	node->i_mode = FM_IFREG | 0600;
+	node->i_links_count = 1;
+	node->i_atime = node->i_ctime = node->i_mtime = timestamp;
+	memcpy(fs->sb->s_jnl_blocks, node->i_block, sizeof(node->i_block));
+	fs->sb->s_jnl_blocks[16] = node->i_size;
+	put_nod(ni);
+	fs->sb->s_journal_inum = EXT3_JOURNAL_INO;
+	fs->sb->s_jnl_backup_type = 1;
+	fs->sb->s_mkfs_time = timestamp;
+	fs->sb->s_feature_compat |= EXT3_FEATURE_COMPAT_HAS_JOURNAL;
+}
+
 // initialize an empty filesystem
 static filesystem *
 init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
@@ -4049,7 +4134,7 @@ load_fs(FILE *fh, int swapit, char *fname)
 		if (fs->sb->s_inode_size != EXT2_GOOD_OLD_INODE_SIZE)
 			error_msg_and_die("inode size incompatible");
 		if (fs->sb->s_feature_compat
-		    & ~EXT2_FEATURE_COMPAT_EXT_ATTR)
+		    & ~(EXT2_FEATURE_COMPAT_EXT_ATTR | EXT3_FEATURE_COMPAT_HAS_JOURNAL))
 			error_msg_and_die("Unsupported compat features");
 		if (fs->sb->s_feature_incompat & ~EXT2_FEATURE_INCOMPAT_FILETYPE)
 			error_msg_and_die("Unsupported incompat features");
@@ -4597,6 +4682,8 @@ showhelp(void)
 	"  -P, --squash-perms                Squash permissions on all files.\n"
 	"  -X, --xattrs                      Copy extended attributes from source files.\n"
 	"  -F, --filetype                    Store file types in directory entries.\n"
+	"  -j, --journal                     Create an internal ext3 journal.\n"
+	"  -J, --journal-blocks <blocks>     Set journal size (implies -j).\n"
 	"  -h, --help\n"
 	"  -V, --version\n"
 	"  -v, --verbose\n\n"
@@ -4664,6 +4751,8 @@ main(int argc, char **argv)
 	int squash_perms = 0;
 	int copy_xattrs = 0;
 	int filetype = 0;
+	int journal_requested = 0;
+	uint32 journal_blocks = 0;
 	uint16 endian = 1;
 	int bigendian = !*(char*)&endian;
 	char *volumelabel = NULL;
@@ -4700,6 +4789,8 @@ main(int argc, char **argv)
 	  { "squash-perms",	no_argument,		NULL, 'P' },
 	  { "xattrs",		no_argument,		NULL, 'X' },
 	  { "filetype",		no_argument,		NULL, 'F' },
+	  { "journal",		no_argument,		NULL, 'j' },
+	  { "journal-blocks",	required_argument,	NULL, 'J' },
 	  { "help",		no_argument,		NULL, 'h' },
 	  { "version",		no_argument,		NULL, 'V' },
 	  { "verbose",		no_argument,		NULL, 'v' },
@@ -4708,11 +4799,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXFhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:zfqUPXFjhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXFhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:zfqUPXFjhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -4803,6 +4894,15 @@ main(int argc, char **argv)
 			case 'F':
 				filetype = 1;
 				break;
+			case 'j':
+				journal_requested = 1;
+				break;
+			case 'J':
+				journal_blocks = parse_number(optarg, "--journal-blocks", INT_MAX);
+				if(journal_blocks < 1024)
+					error_msg_and_die("journal must contain at least 1024 blocks");
+				journal_requested = 1;
+				break;
 			case 'h':
 				showhelp();
 				exit(0);
@@ -4832,6 +4932,10 @@ main(int argc, char **argv)
 		fs_timestamp = normalized_time;
 	if(extra_requested && (fsin || nbblocks > 0))
 		error_msg_and_die("--extra-blocks requires automatic sizing (no -x or positive -b)");
+	if(journal_requested && fsin)
+		error_msg_and_die("create a journal on a new image, without -x");
+	if(journal_blocks > 0x7fffffffU / BLOCKSIZE)
+		error_msg_and_die("journal size must be less than 2 GiB");
 
 	int numstdin = 0;
 	for(i = 0; i < nlayers; i++)
@@ -4866,6 +4970,13 @@ main(int argc, char **argv)
 			stats_entry(&stats, "lost+found", 0);
 		populate_fs(NULL, layers, nlayers, squash_uids, squash_perms, copy_xattrs, fs_timestamp, &stats);
 		stats_finish(&stats);
+		if(journal_requested) {
+			if(!journal_blocks)
+				journal_blocks = default_journal_blocks(nbblocks > 0 ? (unsigned long)nbblocks : stats.nblocks);
+			if(nbblocks > 0 && journal_blocks > nbblocks / 2)
+				error_msg_and_die("journal cannot exceed half the filesystem");
+			stats.nblocks += calc_file_alloc_blocks((unsigned long)journal_blocks * BLOCKSIZE);
+		}
 
 		/* Root inode (always present) */
 		stats.ninodes++;
@@ -4936,8 +5047,10 @@ main(int argc, char **argv)
 						if(group_has_super(g))
 							total_overhead += 1 /*sb*/ + gdsz;
 					}
-					nbblocks = first_block + data_blocks + total_overhead;
+				nbblocks = first_block + data_blocks + total_overhead;
 				}
+				if(journal_blocks && nbblocks < 2 * journal_blocks)
+					nbblocks = 2 * journal_blocks;
 				if(nbblocks == prev_nbblocks)
 					break;
 			}
@@ -5021,6 +5134,8 @@ main(int argc, char **argv)
 		}
 		fs = init_fs(nbblocks, nbinodes, nbresrvd, holes,
 			     fs_timestamp, creator_os, bigendian, fsout);
+		if(journal_blocks)
+			create_journal(fs, journal_blocks, fs_timestamp);
 		fs_upgrade_rev1_largefile(fs);
 	}
 	if(filetype)
