@@ -3119,7 +3119,7 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 	char *c, type, *path = NULL, *path2 = NULL, *dir, *name, *line = NULL;
 	size_t len;
 	struct stat st;
-	int nbargs, lineno = 0;
+	int nbargs, path_end, lineno = 0;
 	nod_info *ni;
 	inode *pnode;
 
@@ -3131,8 +3131,6 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 		mode = uid = gid = major = minor = 0;
 		start = 0; increment = 1; count = 0;
 		lineno++;
-		if((c = strchr(line, '#')))
-			*c = 0;
 		if (path) {
 			free(path);
 			path = NULL;
@@ -3141,13 +3139,19 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 			free(path2);
 			path2 = NULL;
 		}
-		nbargs = sscanf (line, "%" SCANF_PREFIX "s %c %lo %lu %lu %lu %lu %lu %lu %lu",
-					SCANF_STRING(path), &type, &mode, &uid, &gid, &major, &minor,
+		/* A hash within the pathname is literal; comments may precede
+		 * the pathname or follow it. %n includes any leading whitespace. */
+		nbargs = sscanf(line, "%" SCANF_PREFIX "s%n", SCANF_STRING(path), &path_end);
+		if(nbargs < 1 || path[0] == '#')
+			continue;
+		if((c = strchr(line + path_end, '#')))
+			*c = 0;
+		nbargs = sscanf(line + path_end, " %c %lo %lu %lu %lu %lu %lu %lu %lu",
+					&type, &mode, &uid, &gid, &major, &minor,
 					&start, &increment, &count);
-		if(nbargs < 3)
+		if(nbargs < 2)
 		{
-			if(nbargs > 0)
-				error_msg("device table line %d skipped: bad format for entry '%s'", lineno, path);
+			error_msg("device table line %d skipped: bad format for entry '%s'", lineno, path);
 			continue;
 		}
 		mode &= FM_IMASK;

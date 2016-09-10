@@ -129,6 +129,27 @@ for tool in e2fsck debugfs dumpe2fs; do
 	fi
 done
 
+echo "Testing hashes and leading whitespace in device tables"
+gen_setup
+cat > "$test_dir/devices" <<'EOF'
+# comment
+   # indented comment
+
+/foo#bar d 755 0 0 # trailing comment
+   /foo##bar d 700 0 0
+	/# d 755 0 0
+EOF
+./genext2fs -b 64 -f -D "$test_dir/devices" "$test_img" 2> "$test_dir/log"
+if grep -q 'skipped' "$test_dir/log"; then
+	cat "$test_dir/log"
+	exit 1
+fi
+e2fsck -fn "$test_img"
+for path in '/foo#bar' '/foo##bar' '/#'; do
+	debugfs -R "stat $path" "$test_img" 2>/dev/null | grep -q 'Type: directory'
+done
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"

@@ -169,6 +169,9 @@ uid is the user id for the target file, gid is the group id for the
 target file.  The rest of the entries (major, minor, etc) apply only 
 to device special files.
 
+Lines whose first non-whitespace character is # are comments.
+Within the name field, # is literal; after that field, # starts a comment.
+
 An example device file follows:
 
 .RS
