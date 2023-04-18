@@ -192,9 +192,19 @@ struct tar_header {
 	char prefix[155];
 };
 
+#define STATS_DIR_BUCKETS 1024
+struct stats_dir {
+	char *path;
+	unsigned long blocks;
+	unsigned int used;
+	struct stats_dir *next;
+};
+
 struct stats {
 	unsigned long nblocks;
 	unsigned long ninodes;
+	const char *path;
+	struct stats_dir *dirs[STATS_DIR_BUCKETS];
 };
 
 
@@ -2639,12 +2649,12 @@ calc_file_alloc_blocks(unsigned long size)
 	 *  - 3rd indirect blocks: + (1 + ADDR_PER_BLOCK + ADDR_PER_BLOCK*ADDR_PER_BLOCK + ADDR_PER_BLOCK*ADDR_PER_BLOCK*ADDR_PER_BLOCK)
 	 */
 
-	if(file_blocks <= EXT2_NDIR_BLOCKS)
+	if(file_blocks <= EXT2_IND_BLOCK)
 		return file_blocks;
 
 	// All direct blocks used
-	file_blocks -= EXT2_NDIR_BLOCKS;
-	final_file_blocks = EXT2_NDIR_BLOCKS;
+	file_blocks -= EXT2_IND_BLOCK;
+	final_file_blocks = EXT2_IND_BLOCK;
 
 	// Need 1st indirection
 	if(file_blocks <= (long)ADDR_PER_BLOCK)
@@ -2680,6 +2690,100 @@ calc_file_alloc_blocks(unsigned long size)
 	}
 
 	return -1;
+}
+
+/* Canonical image paths let different layers share directory accounting. */
+static char *
+stats_path(const char *base, const char *path)
+{
+	size_t len = strlen(base) + strlen(path) + 2;
+	char *full = malloc(len), *src, *dst;
+	if(!full)
+		error_msg_and_die("out of memory counting directories");
+	SNPRINTF(full, len, "%s/%s", path[0] == '/' ? "" : base, path);
+	src = dst = full;
+	while(*src) {
+		char *part;
+		size_t n;
+		while(*src == '/') src++;
+		part = src;
+		while(*src && *src != '/') src++;
+		n = src - part;
+		if(!n || (n == 1 && part[0] == '.')) continue;
+		if(n == 2 && !strncmp(part, "..", 2)) {
+			while(dst > full && *--dst != '/') {}
+			continue;
+		}
+		*dst++ = '/';
+		memmove(dst, part, n);
+		dst += n;
+	}
+	if(dst == full) *dst++ = '/';
+	*dst = 0;
+	return full;
+}
+
+static struct stats_dir *
+stats_directory(struct stats *stats, const char *path)
+{
+	unsigned int hash = 5381;
+	const unsigned char *p;
+	struct stats_dir *dir;
+	for(p = (const unsigned char *)path; *p; p++) hash = hash * 33 + *p;
+	hash %= STATS_DIR_BUCKETS;
+	for(dir = stats->dirs[hash]; dir; dir = dir->next)
+		if(!strcmp(dir->path, path)) return dir;
+	dir = calloc(1, sizeof(*dir));
+	if(!dir) error_msg_and_die("out of memory counting directories");
+	dir->path = xstrdup(path);
+	dir->blocks = 1;
+	dir->used = 24; /* . and .. */
+	dir->next = stats->dirs[hash];
+	stats->dirs[hash] = dir;
+	return dir;
+}
+
+static void
+stats_entry(struct stats *stats, const char *path, int is_dir)
+{
+	char *full = stats_path(stats->path, path);
+	char *name = strrchr(full, '/');
+	unsigned int reclen;
+	struct stats_dir *parent;
+	if(is_dir) stats_directory(stats, full);
+	if(!name[1]) { free(full); return; }
+	if(strlen(name + 1) > 255)
+		error_msg_and_die("bad name '%s' (too long)", name + 1);
+	reclen = sizeof(directory) + rndup(strlen(name + 1), 4);
+	*name = 0;
+	parent = stats_directory(stats, *full ? full : "/");
+	/* Sequential packing is an upper bound on add2dir's first-fit packing.
+	 * Duplicate entries may overestimate, but cannot make the image too small. */
+	if(parent->used + reclen > BLOCKSIZE) {
+		parent->blocks++;
+		parent->used = 0;
+	}
+	parent->used += reclen;
+	free(full);
+}
+
+static void
+stats_finish(struct stats *stats)
+{
+	unsigned int i;
+	for(i = 0; i < STATS_DIR_BUCKETS; i++) {
+		struct stats_dir *dir = stats->dirs[i];
+		while(dir) {
+			struct stats_dir *next = dir->next;
+			long blocks = calc_file_alloc_blocks(dir->blocks * BLOCKSIZE);
+			if(blocks < 0) error_msg_and_die("directory too large: %s", dir->path);
+			stats->nblocks += blocks;
+			free(dir->path);
+			free(dir);
+			dir = next;
+		}
+		stats->dirs[i] = NULL;
+	}
 }
 
 static void
@@ -2747,6 +2851,20 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			uid = gid = 0;
 		if (squash_perms)
 			mode &= ~(FM_IRWXG | FM_IRWXO);
+		/* GNU long names and link targets are needed by both passes. */
+		if(type == 'L' || type == 'K') {
+			char **text = type == 'L' ? &longname : &longlink;
+			size_t *capacity = type == 'L' ? &longname_size : &longlink_size;
+			free(*text);
+			*capacity = filesize + padding + BLOCKSIZE;
+			*text = calloc(1, *capacity);
+			if(!*text) error_msg_and_die("out of memory reading tar name");
+			if(fread(*text, 1, filesize + padding, fh) != filesize + padding)
+				error_msg_and_die("truncated tar name");
+			if(type == 'L') has_longname = 1;
+			else has_longlink = 1;
+			continue;
+		}
 		if(has_longname)
 		{
 			path = longname;
@@ -2759,17 +2877,22 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		}
 		if (stats)
 		{
+			stats_entry(stats, path, type == '5');
 			switch (type)
 			{
 				case '5':
 					stats->ninodes++;
-					stats->nblocks++; // each directory uses at least 1 block
 					break;
 				case '2':
-					if (strlen(tarhead->linkedname) >= 4 * (EXT2_TIND_BLOCK+1))
-						stats->nblocks += (filesize + BLOCKSIZE - 1) / BLOCKSIZE;
+				{
+					size_t linksize = has_longlink ? strlen(longlink) :
+						strnlen(tarhead->linkedname, sizeof(tarhead->linkedname));
+					if(linksize >= 4 * (EXT2_TIND_BLOCK+1))
+						stats->nblocks += calc_file_alloc_blocks(linksize);
+					has_longlink = 0;
 					stats->ninodes++;
 					break;
+				}
 				case '0':
 				case 0:
 				case '7':
@@ -2868,30 +2991,6 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					nod = mknod_fs(fs, nod, name, mode|FM_IFBLK, uid, gid, major, minor, ctime, mtime);
 					fseek(fh, filesize + padding, SEEK_CUR);
 					break;
-				case 'L':
-					if(has_longname)
-						error_msg("tarball longname to '%s' hasn't been consumed", longname);
-					if(filesize + padding > longname_size)
-					{
-						if(longname)
-							free(longname);
-						longname = malloc(longname_size = filesize + padding);
-					}
-					fread(longname, longname_size, 1, fh);
-					has_longname = 1;
-					break;
-				case 'K':
-					if(has_longlink)
-						error_msg("tarball longlink to '%s' hasn't been consumed", longlink);
-					if(filesize + padding > longlink_size)
-					{
-						if(longlink)
-							free(longlink);
-						longlink = malloc(longlink_size = filesize + padding);
-					}
-					fread(longlink, longlink_size, 1, fh);
-					has_longlink = 1;
-					break;
 				default:
 					error_msg("tarball entry %s skipped: bad type '%c' for entry '%s'", path, type, name);
 					fseek(fh, filesize + padding, SEEK_CUR);
@@ -2954,6 +3053,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		mode = archive_entry_mode(entry);
 		if (stats)
 		{
+			stats_entry(stats, archive_entry_pathname(entry), (mode & S_IFMT) == S_IFDIR);
 			// depending on the archive, the entry size might not
 			// be set in the first place in which case the
 			// estimate might be totally off
@@ -2961,8 +3061,9 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			switch(mode & S_IFMT)
 			{
 				case S_IFLNK:
+					filesize = strlen(archive_entry_symlink(entry));
 					if(filesize >= 4 * (EXT2_TIND_BLOCK+1))
-						stats->nblocks += (filesize + BLOCKSIZE - 1) / BLOCKSIZE;
+						stats->nblocks += calc_file_alloc_blocks(filesize);
 					stats->ninodes++;
 					if(archive_entry_xattr_count(entry) > 0)
 						stats->nblocks++;
@@ -2984,7 +3085,6 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					break;
 				case S_IFDIR:
 					stats->ninodes++;
-					stats->nblocks++; // each directory uses at least 1 block
 					if(archive_entry_xattr_count(entry) > 0)
 						stats->nblocks++;
 					break;
@@ -3221,10 +3321,21 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 				continue;
 		}
 		if(stats) {
-			if(count > 0)
+			if(count > 0) {
+				unsigned long i;
+				size_t size = strlen(path) + 32;
+				char *numbered = malloc(size);
+				if(!numbered) error_msg_and_die("out of memory counting devices");
+				for(i = start; i < count; i++) {
+					SNPRINTF(numbered, size, "%s%lu", path, i);
+					stats_entry(stats, numbered, type == 'd');
+				}
+				free(numbered);
 				stats->ninodes += count - start;
-			else
+			} else {
+				stats_entry(stats, path, type == 'd');
 				stats->ninodes++;
+			}
 		} else {
 			if(count > 0)
 			{
@@ -3296,7 +3407,8 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 			uid = gid = 0;
 		if(squash_perms)
 			mode &= ~(FM_IRWXG | FM_IRWXO);
-		if(stats)
+		if(stats) {
+			stats_entry(stats, name, S_ISDIR(st.st_mode));
 			switch(st.st_mode & S_IFMT)
 			{
 				case S_IFLNK:
@@ -3327,22 +3439,29 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 #endif
 					break;
 				case S_IFDIR:
+				{
+					const char *parent_path = stats->path;
+					char *child_path = stats_path(parent_path, name);
 					stats->ninodes++;
-					stats->nblocks++; // each directory uses at least 1 block
 #if HAVE_LLISTXATTR
 					if(copy_xattrs && llistxattr(dent->d_name, NULL, 0) > 0)
 						stats->nblocks++;
 #endif
 					if(chdir(dent->d_name) < 0)
 						perror_msg_and_die(dent->d_name);
+					stats->path = child_path;
 					add2fs_from_dir(fs, this_nod, squash_uids, squash_perms, copy_xattrs, fs_timestamp, stats);
+					stats->path = parent_path;
+					free(child_path);
 					if (chdir("..") == -1)
 						perror_msg_and_die("..");
 
 					break;
+				}
 				default:
 					break;
 			}
+		}
 		else
 		{
 			if((nod = find_dir(fs, this_nod, name)))
@@ -4275,8 +4394,9 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 		struct stat st;
 		FILE *fh;
 		int pdir;
-		char *pdest;
+		char *pdest, *stats_base = NULL;
 		uint32 nod = EXT2_ROOT_INO;
+		if(stats) stats->path = "/";
 		if((pdest = strrchr(fslayers[i].path, ':')))
 		{
 			*(pdest++) = 0;
@@ -4287,10 +4407,13 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 			} else if(stats) {
 				/* Account for intermediate directories that
 				   mkdirp_fs will create on the real pass */
-				const char *p = pdest;
+				char *p = pdest;
 				while(*p == '/') p++;
 				while(*p) {
-					stats->nblocks++;
+					char *end = strchr(p, '/');
+					if(end) *end = 0;
+					stats_entry(stats, pdest, 1);
+					if(end) *end = '/';
 					stats->ninodes++;
 					p = strchr(p, '/');
 					if(p) { while(*p == '/') p++; }
@@ -4302,6 +4425,10 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 		if (stats != NULL && strcmp(fslayers[i].path, "-") == 0) {
 			if(pdest) *(pdest-1) = ':';
 			continue;
+		}
+		if(stats) {
+			stats_base = stats_path("/", pdest ? pdest : "/");
+			stats->path = stats_base;
 		}
 		stat(fslayers[i].path, &st);
 		switch(fslayers[i].type)
@@ -4349,6 +4476,7 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 				break;
 		}
 		if(pdest) *(pdest-1) = ':';
+		free(stats_base);
 	}
 }
 
@@ -4591,16 +4719,18 @@ main(int argc, char **argv)
 	}
 	else
 	{
-		stats.ninodes = 0;
-		stats.nblocks = 0;
-
-		populate_fs(NULL, layers, nlayers, squash_uids, squash_perms, copy_xattrs, fs_timestamp, &stats);
-
 		if(reserved_frac == -1)
 			reserved_frac = 1.0 * RESERVED_BLOCKS;
 
-		/* Add root directory block (always present) */
-		stats.nblocks++;
+		memset(&stats, 0, sizeof(stats));
+		stats.path = "/";
+		stats_directory(&stats, "/");
+		if(reserved_frac > 0)
+			stats_entry(&stats, "lost+found", 0);
+		populate_fs(NULL, layers, nlayers, squash_uids, squash_perms, copy_xattrs, fs_timestamp, &stats);
+		stats_finish(&stats);
+
+		/* Root inode (always present) */
 		stats.ninodes++;
 
 		/* Add reserved inodes (EXT2_FIRST_INO - 1 = 10 reserved inodes) */
@@ -4637,6 +4767,12 @@ main(int argc, char **argv)
 			{
 				unsigned long prev_nbblocks = nbblocks;
 				nbgroups = (nbblocks - first_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
+				{
+					unsigned long required_inodes = nbinodes == -1 ? stats.ninodes :
+						(unsigned long)nbinodes;
+					uint32 inode_groups = (required_inodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
+					if(nbgroups < inode_groups) nbgroups = inode_groups;
+				}
 				if(nbinodes == -1)
 					nbinodes_per_group = rndup((stats.ninodes + nbgroups - 1) / nbgroups,
 								   (BLOCKSIZE / sizeof(inode)));
@@ -4682,6 +4818,12 @@ main(int argc, char **argv)
 			data_blocks += (unsigned long)(data_blocks * reserved_frac);
 
 			nbgroups = (nbblocks - first_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
+			{
+				unsigned long required_inodes = nbinodes == -1 ? stats.ninodes :
+					(unsigned long)nbinodes;
+				uint32 inode_groups = (required_inodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
+				if(nbgroups < inode_groups) nbgroups = inode_groups;
+			}
 			if(nbinodes == -1)
 				nbinodes_per_group = rndup((stats.ninodes + nbgroups - 1) / nbgroups,
 							   (BLOCKSIZE / sizeof(inode)));

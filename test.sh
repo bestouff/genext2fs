@@ -150,6 +150,27 @@ for path in '/foo#bar' '/foo##bar' '/#'; do
 done
 gen_cleanup
 
+echo "Testing automatic sizing of directory entries and tar symlinks"
+gen_setup
+mkdir "$test_dir/tree" "$test_dir/tree/nested"
+longname=$(printf '%240s' '' | tr ' ' A)
+target=$(printf '%90s' '' | tr ' ' x)
+for i in $(seq 1 180); do
+	: > "$test_dir/tree/$longname$i"
+	: > "$test_dir/tree/nested/file$i"
+	ln -s "$target" "$test_dir/tree/link$i"
+done
+tar --format=gnu -cf "$test_dir/input.tar" -C "$test_dir/tree" .
+for blocksz in 1024 2048 4096; do
+	./genext2fs -B "$blocksz" -m 0 -f -d "$test_dir/tree:/usr/data" "$test_img"
+	e2fsck -fn "$test_img"
+	debugfs -R "stat /usr/data/${longname}180" "$test_img" 2>/dev/null | grep -q 'Type: regular'
+	./genext2fs -B "$blocksz" -m 0 -f -a "$test_dir/input.tar:/usr/data" "$test_img"
+	e2fsck -fn "$test_img"
+	debugfs -R 'stat /usr/data/link180' "$test_img" 2>/dev/null | grep -q 'Size: 90'
+done
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"
