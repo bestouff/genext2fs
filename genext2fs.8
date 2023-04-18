@@ -70,6 +70,13 @@ fancy options).
 .BI "\-b, \-\-size\-in\-blocks blocks"
 Size of the image in blocks.
 .TP
+.BI "\-r, \-\-extra\-blocks blocks[%]"
+Add free data blocks to an automatically sized image. A percentage adds that
+fraction of the estimated content blocks, rounded up. An optional leading +
+is accepted, for example \fB-r +5%\fP. This is separate from the reserved-block
+percentage set by \fB-m\fP. Use \fB-N\fP or \fB-i\fP to add free inodes.
+Cannot be combined with \fB-x\fP or a positive \fB-b\fP value.
+.TP
 .BI "\-B, \-\-block-size bytes"
 Size of a filesystem block in bytes.
 .TP

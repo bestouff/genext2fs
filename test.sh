@@ -171,6 +171,23 @@ for blocksz in 1024 2048 4096; do
 done
 gen_cleanup
 
+echo "Testing extra free blocks with automatic sizing"
+gen_setup
+dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null
+./genext2fs -m 0 -f -d "$test_dir" "$test_img"
+base_free=$(dumpe2fs -h "$test_img" 2>/dev/null | sed -n 's/^Free blocks: *//p')
+for extra in 100 +100%; do
+	./genext2fs -m 0 -f -r "$extra" -d "$test_dir" "$test_img"
+	e2fsck -fn "$test_img"
+	free=$(dumpe2fs -h "$test_img" 2>/dev/null | sed -n 's/^Free blocks: *//p')
+	[ "$free" -ge "$((base_free + 100))" ]
+done
+for extra in -1 5garbage 999999999999999999999999; do
+	if ./genext2fs -r "$extra" "$test_img" 2>/dev/null; then exit 1; fi
+done
+if ./genext2fs -b 100 -r 1 "$test_img" 2>/dev/null; then exit 1; fi
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"

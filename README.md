@@ -112,6 +112,13 @@ Fill unallocated blocks with value.
 
 Make files with holes.
 
+**-r, --extra-blocks blocks[%]**
+
+Add free space to an automatically sized image, for example `-r 100` or
+`-r +5%`. Percentages apply to estimated content blocks and round up.
+Use `-N` or `-i` for additional inodes. Cannot be combined with `-x` or
+a positive `-b`.
+
 **-f, --faketime**
 
 Use a timestamp of 0 for inode and filesystem creation, instead of the

@@ -4497,6 +4497,7 @@ showhelp(void)
 	"  -a, --tarball <file>[:path]       Copy from a tar archive into path (or root)\n"
 	"  -B, --block-size <bytes>\n"
 	"  -b, --size-in-blocks <blocks>\n"
+	"  -r, --extra-blocks <blocks|N%>    Add free space to an automatically sized image.\n"
 	"  -i, --bytes-per-inode <bytes per inode>\n"
 	"  -N, --number-of-inodes <number of inodes>\n"
 	"  -L, --volume-label <string>\n"
@@ -4542,6 +4543,18 @@ lookup_creator_os(const char *name)
                 return EXT2_OS_LINUX;
 }
 
+static uint32
+parse_number(const char *value, const char *option, uint32 maximum)
+{
+	char *end;
+	unsigned long long number;
+	errno = 0;
+	number = strtoull(value, &end, 10);
+	if(!isdigit((unsigned char)value[0]) || *end || errno == ERANGE || number > maximum)
+		error_msg_and_die("%s requires an integer from 0 to %lu", option, (unsigned long)maximum);
+	return number;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4571,6 +4584,8 @@ main(int argc, char **argv)
 	int i;
 	int c;
 	struct stats stats;
+	uint32 extra_blocks = 0;
+	int extra_percent = 0, extra_requested = 0;
 
 #if HAVE_GETOPT_LONG
 	struct option longopts[] = {
@@ -4580,6 +4595,7 @@ main(int argc, char **argv)
 	  { "tarball",		required_argument,	NULL, 'a' },
 	  { "block-size",	required_argument,	NULL, 'B' },
 	  { "size-in-blocks",	required_argument,	NULL, 'b' },
+	  { "extra-blocks",	required_argument,	NULL, 'r' },
 	  { "bytes-per-inode",	required_argument,	NULL, 'i' },
 	  { "number-of-inodes",	required_argument,	NULL, 'N' },
 	  { "volume-label",     required_argument,      NULL, 'L' },
@@ -4601,11 +4617,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:i:N:L:m:o:g:e:zfqUPXhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:zfqUPXhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:i:N:L:m:o:g:e:zfqUPXhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:zfqUPXhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -4630,6 +4646,17 @@ main(int argc, char **argv)
 			case 'b':
 				nbblocks = SI_atof(optarg);
 				break;
+			case 'r':
+			{
+				char *value = xstrdup(optarg[0] == '+' ? optarg + 1 : optarg);
+				size_t len = strlen(value);
+				extra_percent = len && value[len - 1] == '%';
+				if(extra_percent) value[len - 1] = 0;
+				extra_blocks = parse_number(value, "--extra-blocks", INT_MAX);
+				extra_requested = 1;
+				free(value);
+				break;
+			}
 			case 'i':
 				bytes_per_inode = SI_atof(optarg);
 				break;
@@ -4695,6 +4722,8 @@ main(int argc, char **argv)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");
 	if(creator_os < 0)
 		error_msg_and_die("Creator OS unknown.");
+	if(extra_requested && (fsin || nbblocks > 0))
+		error_msg_and_die("--extra-blocks requires automatic sizing (no -x or positive -b)");
 
 	int numstdin = 0;
 	for(i = 0; i < nlayers; i++)
@@ -4747,6 +4776,12 @@ main(int argc, char **argv)
 
 			/* Add reserved blocks as a fraction of data blocks */
 			unsigned long data_blocks = stats.nblocks;
+			unsigned long long extra = extra_blocks;
+			if(extra_percent)
+				extra = ((unsigned long long)data_blocks * extra_blocks + 99) / 100;
+			if(extra > INT_MAX || data_blocks > INT_MAX - extra)
+				error_msg_and_die("requested image is too large");
+			data_blocks += extra;
 			data_blocks += (unsigned long)(data_blocks * reserved_frac);
 
 			/* lost+found directory: 1 inode + 16 data blocks (if reserved > 0)
@@ -4798,6 +4833,8 @@ main(int argc, char **argv)
 				if(nbblocks == prev_nbblocks)
 					break;
 			}
+			if(nbblocks > INT_MAX)
+				error_msg_and_die("requested image is too large");
 		}
 		else
 		{
