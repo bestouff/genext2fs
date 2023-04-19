@@ -188,6 +188,35 @@ done
 if ./genext2fs -b 100 -r 1 "$test_img" 2>/dev/null; then exit 1; fi
 gen_cleanup
 
+echo "Testing timestamp normalization"
+gen_setup
+mkdir "$test_dir/tree"
+echo content > "$test_dir/tree/file"
+ln -s file "$test_dir/tree/link"
+echo '/device p 600 0 0' > "$test_dir/devices"
+for input in directory tar; do
+	for date in 200101010000 202012312359; do
+		TZ=UTC touch -h -t "$date" "$test_dir/tree/file" "$test_dir/tree/link" "$test_dir/devices"
+		if [ "$input" = tar ]; then
+			tar --format=gnu -cf "$test_dir/input.tar" -C "$test_dir/tree" .
+			set -- -a "$test_dir/input.tar"
+		else
+			set -- -d "$test_dir/tree"
+		fi
+		SOURCE_DATE_EPOCH=42 ./genext2fs -b 100 -t 1234567890 -f "$@" -D "$test_dir/devices" "$test_img"
+		e2fsck -fn "$test_img"
+		for path in / /file /link /device; do
+			[ "$(debugfs -R "stat $path" "$test_img" 2>/dev/null | grep -c '0x499602d2')" -eq 3 ]
+		done
+		if [ "$date" = 200101010000 ]; then
+			cp "$test_img" "$test_dir/first.img"
+		else
+			cmp "$test_img" "$test_dir/first.img"
+		fi
+	done
+done
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"

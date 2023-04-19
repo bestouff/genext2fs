@@ -119,6 +119,13 @@ Add free space to an automatically sized image, for example `-r 100` or
 Use `-N` or `-i` for additional inodes. Cannot be combined with `-x` or
 a positive `-b`.
 
+**-t, --timestamp seconds**
+
+Normalize atime, ctime, and mtime of created or explicitly updated entries
+to a Unix timestamp, for reproducible images regardless of source mtimes.
+Applies to directory, tar, and device-table input, and to new filesystem
+creation timestamps. Overrides `-f` and `SOURCE_DATE_EPOCH`.
+
 **-f, --faketime**
 
 Use a timestamp of 0 for inode and filesystem creation, instead of the

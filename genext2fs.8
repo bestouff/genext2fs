@@ -107,6 +107,13 @@ Make files with holes.
 .BI "\-f, \-\-faketime"
 Use a timestamp of 0 for inode and filesystem creation, instead of the present. Useful for testing. See also SOURCE_DATE_EPOCH.
 .TP
+.BI "\-t, \-\-timestamp seconds"
+Set atime, ctime, and mtime of created or explicitly updated entries to the
+given Unix timestamp, including directory, tar, and device-table input.
+Also set creation timestamps of a new filesystem. Takes precedence over
+\fB-f\fP and SOURCE_DATE_EPOCH. Unlike \fB-f\fP, this normalizes imported mtimes.
+With \fB-x\fP, existing entries that are not updated retain their timestamps.
+.TP
 .BI "\-q, \-\-squash"
 Squash permissions and owners (same as -P -U).
 .TP

@@ -220,6 +220,8 @@ typedef unsigned int uint32;
 // block size
 
 static uint32 blocksize = 1024;
+static int normalize_time = 0;
+static uint32 normalized_time;
 
 #define SUPERBLOCK_OFFSET	1024
 #define SUPERBLOCK_SIZE		1024
@@ -2111,6 +2113,8 @@ chmod_fs(filesystem *fs, uint32 nod, uint16 mode, uint16 uid, uint16 gid)
 	node->i_mode = (node->i_mode & ~FM_IMASK) | (mode & FM_IMASK);
 	node->i_uid = uid;
 	node->i_gid = gid;
+	if(normalize_time)
+		node->i_atime = node->i_ctime = node->i_mtime = normalized_time;
 	put_nod(ni);
 }
 
@@ -2151,6 +2155,8 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint1
 	}
 	node->i_uid = uid;
 	node->i_gid = gid;
+	if(normalize_time)
+		ctime = mtime = normalized_time;
 	node->i_atime = mtime;
 	node->i_ctime = ctime;
 	node->i_mtime = mtime;
@@ -4507,6 +4513,7 @@ showhelp(void)
 	"  -e, --fill-value <value>          Fill unallocated blocks with value.\n"
 	"  -z, --allow-holes                 Allow files with holes.\n"
 	"  -f, --faketime                    Set filesystem timestamps to 0 (for testing).\n"
+	"  -t, --timestamp <seconds>        Normalize imported timestamps to Unix seconds.\n"
 	"  -q, --squash                      Same as \"-U -P\".\n"
 	"  -U, --squash-uids                 Squash owners making all files be owned by root.\n"
 	"  -P, --squash-perms                Squash permissions on all files.\n"
@@ -4605,6 +4612,7 @@ main(int argc, char **argv)
 	  { "fill-value",	required_argument,	NULL, 'e' },
 	  { "allow-holes",	no_argument,		NULL, 'z' },
 	  { "faketime",		no_argument,		NULL, 'f' },
+	  { "timestamp",	required_argument,	NULL, 't' },
 	  { "squash",		no_argument,		NULL, 'q' },
 	  { "squash-uids",	no_argument,		NULL, 'U' },
 	  { "squash-perms",	no_argument,		NULL, 'P' },
@@ -4617,11 +4625,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:zfqUPXhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:zfqUPXhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:zfqUPXhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:zfqUPXhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -4684,6 +4692,10 @@ main(int argc, char **argv)
 			case 'f':
 				fs_timestamp = 0;
 				break;
+			case 't':
+				normalized_time = parse_number(optarg, "--timestamp", 0xffffffffU);
+				normalize_time = 1;
+				break;
 			case 'q':
 				squash_uids = 1;
 				squash_perms = 1;
@@ -4722,6 +4734,8 @@ main(int argc, char **argv)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");
 	if(creator_os < 0)
 		error_msg_and_die("Creator OS unknown.");
+	if(normalize_time)
+		fs_timestamp = normalized_time;
 	if(extra_requested && (fsin || nbblocks > 0))
 		error_msg_and_die("--extra-blocks requires automatic sizing (no -x or positive -b)");
 
@@ -4903,7 +4917,7 @@ main(int argc, char **argv)
 			if(tmp_nbinodes > nbinodes)
 				nbinodes = tmp_nbinodes;
 		}
-		if(fs_timestamp == -1) {
+		if(fs_timestamp == -1 && !normalize_time) {
 			char *source_date_epoch = getenv("SOURCE_DATE_EPOCH");
 			if (source_date_epoch == NULL) {
 				fs_timestamp = time(NULL);
