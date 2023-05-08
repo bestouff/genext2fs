@@ -119,6 +119,13 @@ Add free space to an automatically sized image, for example `-r 100` or
 Use `-N` or `-i` for additional inodes. Cannot be combined with `-x` or
 a positive `-b`.
 
+**-u, --uid uid** / **-G, --gid gid**
+
+Override the numeric owner and group independently, including 32-bit IDs.
+Applies to created or explicitly updated entries in all input formats and
+generated directories. These options override `-U`; `-U` still takes no
+argument and means root:root.
+
 **-t, --timestamp seconds**
 
 Normalize atime, ctime, and mtime of created or explicitly updated entries

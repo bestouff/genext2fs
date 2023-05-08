@@ -121,6 +121,16 @@ Squash permissions and owners (same as -P -U).
 Squash ownership of inodes added using the -d option, making them all
 owned by root:root.
 .TP
+.BI "\-u, \-\-uid uid"
+Override the owner of created or explicitly updated entries with this numeric
+UID (0 through 4294967294). Applies to all input formats and generated
+directories, including the root of a new image. Takes precedence over \fB-U\fP.
+.TP
+.BI "\-G, \-\-gid gid"
+Override the group of created or explicitly updated entries with this numeric
+GID (0 through 4294967294). Independent of \fB-u\fP; takes precedence over \fB-U\fP.
+Existing entries in a starting image retain their ownership unless updated.
+.TP
 .BI "\-P, \-\-squash\-perms"
 Squash permissions of inodes added using the -d option. Analogous to
 "umask 077".

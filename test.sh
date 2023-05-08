@@ -217,6 +217,32 @@ for input in directory tar; do
 done
 gen_cleanup
 
+echo "Testing explicit 32-bit ownership"
+gen_setup
+mkdir "$test_dir/tree"
+echo content > "$test_dir/tree/file"
+ln "$test_dir/tree/file" "$test_dir/tree/hardlink"
+ln -s file "$test_dir/tree/link"
+echo '/device p 600 12 34' > "$test_dir/devices"
+tar --format=gnu -cf "$test_dir/input.tar" -C "$test_dir/tree" .
+for input in directory tar; do
+	if [ "$input" = tar ]; then set -- -a "$test_dir/input.tar";
+	else set -- -d "$test_dir/tree"; fi
+	./genext2fs -b 100 -u 70000 -G 80000 -U "$@" -D "$test_dir/devices" "$test_img"
+	e2fsck -fn "$test_img"
+	for path in / /lost+found /file /hardlink /link /device; do
+		debugfs -R "stat $path" "$test_img" 2>/dev/null | grep -q 'User: *70000 *Group: *80000'
+	done
+done
+./genext2fs -b 100 -u 70000 -D "$test_dir/devices" "$test_img"
+debugfs -R 'stat /device' "$test_img" 2>/dev/null | grep -q 'User: *70000 *Group: *34'
+for option in -u -G; do
+	for value in -1 4294967295 bad; do
+		if ./genext2fs "$option" "$value" "$test_img" 2>/dev/null; then exit 1; fi
+	done
+done
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"

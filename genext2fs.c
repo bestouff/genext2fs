@@ -222,6 +222,8 @@ typedef unsigned int uint32;
 static uint32 blocksize = 1024;
 static int normalize_time = 0;
 static uint32 normalized_time;
+static int force_uid = 0, force_gid = 0;
+static uint32 fixed_uid, fixed_gid;
 
 #define SUPERBLOCK_OFFSET	1024
 #define SUPERBLOCK_SIZE		1024
@@ -676,7 +678,9 @@ struct ext2_xattr_entry {
 	udecl32(i_faddr)               /* Fragment address */ \
 	udecl8(i_frag)                 /* Fragments count*/ \
 	udecl8(i_fsize)                /* Fragment size */ \
-	udecl16(i_pad1)
+	udecl16(i_pad1) \
+	udecl16(i_uid_high)            /* High 16 bits of user id */ \
+	udecl16(i_gid_high)            /* High 16 bits of group id */
 
 #define directory_decl \
 	udecl32(d_inode)               /* Inode entry */ \
@@ -707,7 +711,7 @@ typedef struct
 typedef struct
 {
 	inode_decl
-	uint32 i_reserved2[2];
+	uint32 i_reserved2[1];
 } inode;
 
 typedef struct
@@ -2103,16 +2107,26 @@ find_path(filesystem *fs, uint32 nod, const char * name)
 	return nod;
 }
 
+static void
+set_inode_owner(inode *node, uint32 uid, uint32 gid)
+{
+	if(force_uid) uid = fixed_uid;
+	if(force_gid) gid = fixed_gid;
+	node->i_uid = uid;
+	node->i_uid_high = uid >> 16;
+	node->i_gid = gid;
+	node->i_gid_high = gid >> 16;
+}
+
 // chmod an inode
 void
-chmod_fs(filesystem *fs, uint32 nod, uint16 mode, uint16 uid, uint16 gid)
+chmod_fs(filesystem *fs, uint32 nod, uint16 mode, uint32 uid, uint32 gid)
 {
 	inode *node;
 	nod_info *ni;
 	node = get_nod(fs, nod, &ni);
 	node->i_mode = (node->i_mode & ~FM_IMASK) | (mode & FM_IMASK);
-	node->i_uid = uid;
-	node->i_gid = gid;
+	set_inode_owner(node, uid, gid);
 	if(normalize_time)
 		node->i_atime = node->i_ctime = node->i_mtime = normalized_time;
 	put_nod(ni);
@@ -2120,7 +2134,7 @@ chmod_fs(filesystem *fs, uint32 nod, uint16 mode, uint16 uid, uint16 gid)
 
 // create a simple inode
 static uint32
-mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint16 uid, uint16 gid, uint8 major, uint8 minor, uint32 ctime, uint32 mtime)
+mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint32 uid, uint32 gid, uint8 major, uint8 minor, uint32 ctime, uint32 mtime)
 {
 	uint32 nod;
 	inode *node;
@@ -2153,8 +2167,7 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint1
 		put_gd(gi);
 		break;
 	}
-	node->i_uid = uid;
-	node->i_gid = gid;
+	set_inode_owner(node, uid, gid);
 	if(normalize_time)
 		ctime = mtime = normalized_time;
 	node->i_atime = mtime;
@@ -3889,6 +3902,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	put_gd(gi);
 	itab0 = get_nod(fs, EXT2_ROOT_INO, &ni);
 	itab0->i_mode = FM_IFDIR | FM_IRWXU | FM_IRGRP | FM_IROTH | FM_IXGRP | FM_IXOTH;
+	set_inode_owner(itab0, 0, 0);
 	itab0->i_ctime = fs_timestamp;
 	itab0->i_mtime = fs_timestamp;
 	itab0->i_atime = fs_timestamp;
@@ -4516,6 +4530,8 @@ showhelp(void)
 	"  -t, --timestamp <seconds>        Normalize imported timestamps to Unix seconds.\n"
 	"  -q, --squash                      Same as \"-U -P\".\n"
 	"  -U, --squash-uids                 Squash owners making all files be owned by root.\n"
+	"  -u, --uid <uid>                  Override the owner of created or updated entries.\n"
+	"  -G, --gid <gid>                  Override the group of created or updated entries.\n"
 	"  -P, --squash-perms                Squash permissions on all files.\n"
 	"  -X, --xattrs                      Copy extended attributes from source files.\n"
 	"  -h, --help\n"
@@ -4615,6 +4631,8 @@ main(int argc, char **argv)
 	  { "timestamp",	required_argument,	NULL, 't' },
 	  { "squash",		no_argument,		NULL, 'q' },
 	  { "squash-uids",	no_argument,		NULL, 'U' },
+	  { "uid",		required_argument,	NULL, 'u' },
+	  { "gid",		required_argument,	NULL, 'G' },
 	  { "squash-perms",	no_argument,		NULL, 'P' },
 	  { "xattrs",		no_argument,		NULL, 'X' },
 	  { "help",		no_argument,		NULL, 'h' },
@@ -4625,11 +4643,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:zfqUPXhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:zfqUPXhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -4702,6 +4720,14 @@ main(int argc, char **argv)
 				break;
 			case 'U':
 				squash_uids = 1;
+				break;
+			case 'u':
+				fixed_uid = parse_number(optarg, "--uid", 0xfffffffeU);
+				force_uid = 1;
+				break;
+			case 'G':
+				fixed_gid = parse_number(optarg, "--gid", 0xfffffffeU);
+				force_gid = 1;
 				break;
 			case 'P':
 				squash_perms = 1;
