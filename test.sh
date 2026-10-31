@@ -112,6 +112,14 @@ atest 7c4a6bc8b3b74804d5788a133f9cc862 200 1024 H4sIAAAAAAAAA+3WTW6DMBAF4Fn3FD6B
 dtest_s 500e2e280ed87569e4ee4df4af617fa7 no 200 1024 0
 dtest_s 500e2e280ed87569e4ee4df4af617fa7 yes 200 1024 0
 
+echo "Testing empty tar input from a pipe"
+gen_setup
+dd if=/dev/zero of="$test_dir/empty.tar" bs=10240 count=1 2>/dev/null
+./genext2fs -m 0 -b 8 -N 11 -f -a "$test_dir/empty.tar" "$test_dir/file.img"
+cat "$test_dir/empty.tar" | ./genext2fs -m 0 -b 8 -N 11 -f -a - "$test_img"
+cmp "$test_dir/file.img" "$test_img"
+gen_cleanup
+
 PATH=$PATH:/usr/sbin:/sbin
 export PATH
 for tool in e2fsck debugfs dumpe2fs; do

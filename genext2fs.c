@@ -2936,7 +2936,9 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		error_msg_and_die("Couldn't create archive reader.");
 	if (archive_read_support_filter_all(a) != ARCHIVE_OK)
 		error_msg_and_die("Couldn't enable decompression");
-	if (archive_read_support_format_all(a) != ARCHIVE_OK)
+	/* Other format bidders may seek, which breaks tar input from a pipe
+	 * with affected libarchive versions (libarchive issue #3780). */
+	if (archive_read_support_format_tar(a) != ARCHIVE_OK)
 		error_msg_and_die("Couldn't enable read formats");
 
 	if ((r = archive_read_open_FILE(a, fh)))
