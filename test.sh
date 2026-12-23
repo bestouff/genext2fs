@@ -443,6 +443,24 @@ if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; t
 		exit 1
 	fi
 	gen_cleanup
+
+	# A directory with xattrs must still accept entries added by a
+	# later layer (the xattr block used to be miscounted as data).
+	echo "Testing directory growth with xattrs"
+	gen_setup
+	mkdir -p "$test_dir/l1/sub" "$test_dir/l2/sub"
+	echo a > "$test_dir/l1/sub/a"
+	echo b > "$test_dir/l2/sub/b"
+	setfattr -n user.attr -v "val" "$test_dir/l1/sub"
+	./genext2fs -X -B 1024 -N 32 -b 100 -d "$test_dir/l1" -d "$test_dir/l2" "$test_img" 2>/dev/null
+	if e2fsck -fn "$test_img" > /dev/null 2>&1 && \
+	   [ "$(debugfs -R 'cat /sub/b' "$test_img" 2>/dev/null)" = "b" ]; then
+		echo "  dir growth with xattr: PASS"
+	else
+		echo "  dir growth with xattr: FAIL"
+		exit 1
+	fi
+	gen_cleanup
 else
 	echo "SKIP xattr tests (setfattr/getfattr not found)"
 fi

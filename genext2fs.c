@@ -1719,7 +1719,11 @@ walk_bw(filesystem *fs, uint32 nod, blockwalker *bw, int32 *create, uint32 hole)
 	if(create && (*create) < 0)
 		reduce = 1;
 	inod = get_nod(fs, nod, &ni);
-	if(bw->bnum >= inod->i_blocks / INOBLK)
+	/* i_blocks counts data, indirect, and external xattr blocks, but
+	 * walk_bw advances through only data and indirect blocks. Exclude
+	 * the xattr block (genext2fs always allocates a single block for
+	 * attributes) so traversal stops after the last data block. */
+	if(bw->bnum >= (inod->i_blocks - (inod->i_file_acl ? INOBLK : 0)) / INOBLK)
 	{
 		if(create && (*create) > 0)
 		{
