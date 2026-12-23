@@ -3175,6 +3175,15 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			}
 			else
 				nod = 0;
+			/* Only directories update an existing entry; other types
+			 * would create a second directory entry with the same name,
+			 * which e2fsck reports as a duplicate. Skip them instead. */
+			if(fs && type != '5' && find_dir(fs, nod, name))
+			{
+				error_msg("tarball entry %s skipped: duplicate entry", path);
+				fseek(fh, filesize + padding, SEEK_CUR);
+				continue;
+			}
 			switch (type)
 			{
 				case '5':
