@@ -3260,11 +3260,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					entry_nod = mknod_fs(fs, nod, name, mode|FM_IFSOCK, uid, gid, 0, 0, ctime, mtime);
 					break;
 				case S_IFLNK:
-					lnk = calloc(1, rndup(strlen(archive_entry_symlink(entry)), BLOCKSIZE));
-					strcpy(lnk, archive_entry_symlink(entry));
-					if (lnk == NULL)
-						error_msg_and_die(memory_exhausted);
-					entry_nod = mklink_fs(fs, nod, name, strlen(archive_entry_symlink(entry)), (uint8*)lnk, uid, gid, ctime, mtime);
+					lnk = xstrdup(archive_entry_symlink(entry));
+					entry_nod = mklink_fs(fs, nod, name, strlen(lnk), (uint8*)lnk, uid, gid, ctime, mtime);
 					free(lnk);
 					break;
 				case S_IFREG:
