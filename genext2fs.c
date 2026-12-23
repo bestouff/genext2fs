@@ -2553,7 +2553,13 @@ set_xattrs(filesystem *fs, uint32 nod, struct xattr_item *items, int count)
 		name_len = strlen(suffix);
 		val_size = items[i].value_len;
 
-		// Check space: entry grows forward, value grows backward
+		// Values grow backward from the end of the block. A value larger
+		// than the remaining space would wrap the unsigned value_offset
+		// and copy out of bounds, so reject it before subtracting.
+		if (EXT2_XATTR_SIZE(val_size) > value_offset) {
+			error_msg("xattr block full, skipping %s", items[i].name);
+			continue;
+		}
 		value_offset -= EXT2_XATTR_SIZE(val_size);
 		if ((uint8 *)entry + EXT2_XATTR_LEN(name_len) + 4 > b + value_offset) {
 			error_msg("xattr block full, skipping %s", items[i].name);

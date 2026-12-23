@@ -414,6 +414,25 @@ if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; t
 		exit 1
 	fi
 	gen_cleanup
+
+	# Values that do not fit in a single xattr block must be skipped
+	# rather than wrapping the value offset and corrupting memory.
+	echo "Testing oversized xattr values"
+	gen_setup
+	cd $test_dir
+	echo "hello" > bigattr
+	bigval=$(head -c 600 /dev/zero | tr '\0' A)
+	setfattr -n user.big1 -v "$bigval" bigattr
+	setfattr -n user.big2 -v "$bigval" bigattr
+	cd ..
+	./genext2fs -X -B 1024 -N 32 -b 100 -d $test_dir -f $test_img 2>/dev/null
+	if e2fsck -fn $test_img > /dev/null 2>&1; then
+		echo "  oversized xattr: PASS"
+	else
+		echo "  oversized xattr: FAIL"
+		exit 1
+	fi
+	gen_cleanup
 else
 	echo "SKIP xattr tests (setfattr/getfattr not found)"
 fi
