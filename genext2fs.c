@@ -3566,7 +3566,7 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 					if(oldnod)
 						chmod_fs(fs, oldnod, mode, uid, gid);
 					else
-						mknod_fs(fs, nod, dname, mode, uid, gid, major, minor + (i * increment - start), ctime, mtime);
+						mknod_fs(fs, nod, dname, mode, uid, gid, major, minor + (i - start) * increment, ctime, mtime);
 				}
 				free(dname);
 			}

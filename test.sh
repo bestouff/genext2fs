@@ -491,6 +491,21 @@ debugfs -R 'stat /dev/d10000000000' "$test_img" 2>/dev/null | grep -q 'Type: cha
 echo "  device table large indices: PASS"
 gen_cleanup
 
+# Numbered device minors must be minor + (i - start) * increment, as in
+# mtd-utils; the old minor + (i * increment - start) gave wrong values for
+# increment != 1 and underflowed for increment == 0.
+echo "Testing device table minor increment formula"
+gen_setup
+mkdir -p "$test_dir/root/dev"
+printf '/dev/x c 600 0 0 1 10 5 2 7\n/dev/y c 600 0 0 1 20 3 0 5\n' > "$test_dir/devices"
+./genext2fs -B 1024 -m 0 -N 64 -b 200 -f -d "$test_dir/root" -D "$test_dir/devices" "$test_img" > /dev/null 2>&1
+e2fsck -fn "$test_img"
+debugfs -R 'stat /dev/x5' "$test_img" 2>/dev/null | grep -q 'Device major/minor number: 01:10'
+debugfs -R 'stat /dev/x6' "$test_img" 2>/dev/null | grep -q 'Device major/minor number: 01:12'
+debugfs -R 'stat /dev/y3' "$test_img" 2>/dev/null | grep -q 'Device major/minor number: 01:20'
+echo "  device table minor formula: PASS"
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null
