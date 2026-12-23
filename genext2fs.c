@@ -4811,6 +4811,16 @@ parse_number(const char *value, const char *option, uint32 maximum)
 	return number;
 }
 
+static int
+inodes_for_ratio(long long blocks, float bytes_per_inode, int minimum)
+{
+	long double count;
+	if(bytes_per_inode == -1) return minimum;
+	count = (long double)blocks * BLOCKSIZE / bytes_per_inode;
+	if(count > INT_MAX) error_msg_and_die("requested inode count is too large");
+	return count > minimum ? (int)count : minimum;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -5018,6 +5028,10 @@ main(int argc, char **argv)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");
 	if(creator_os < 0)
 		error_msg_and_die("Creator OS unknown.");
+	if(bytes_per_inode != -1 && !(bytes_per_inode > sizeof(inode) && bytes_per_inode <= LLONG_MAX))
+		error_msg_and_die("bytes per inode must be finite and greater than %lu", (unsigned long)sizeof(inode));
+	if(nbblocks > INT_MAX)
+		error_msg_and_die("requested image is too large");
 	if(normalize_time)
 		fs_timestamp = normalized_time;
 	if(extra_requested && (fsin || nbblocks > 0))
@@ -5079,6 +5093,15 @@ main(int argc, char **argv)
 
 		/* Add reserved inodes (EXT2_FIRST_INO - 1 = 10 reserved inodes) */
 		stats.ninodes += EXT2_FIRST_INO - 1;
+		if(reserved_frac > 0) stats.ninodes++; /* lost+found */
+		if(stats.ninodes > INT_MAX)
+			error_msg_and_die("required inode count is too large");
+		if(nbinodes == -1)
+			nbinodes = stats.ninodes;
+		else if(stats.ninodes > (unsigned long)nbinodes) {
+			fprintf(stderr, "number of inodes too low, increasing to %ld\n", stats.ninodes);
+			nbinodes = stats.ninodes;
+		}
 
 		if(nbblocks <= 0)
 		{
@@ -5088,6 +5111,7 @@ main(int argc, char **argv)
 			uint32 first_block = (BLOCKSIZE == 1024);
 			uint32 nbgroups, gdsz, itblsz;
 			uint32 nbinodes_per_group;
+			int iter;
 
 			/* Add reserved blocks as a fraction of data blocks */
 			unsigned long data_blocks = stats.nblocks;
@@ -5105,7 +5129,6 @@ main(int argc, char **argv)
 			if(reserved_frac > 0)
 			{
 				data_blocks += calc_file_alloc_blocks(16 * BLOCKSIZE);
-				stats.ninodes++;
 			}
 
 			/* Iteratively calculate total blocks including group overhead.
@@ -5113,22 +5136,20 @@ main(int argc, char **argv)
 			 * the number of groups), so we iterate until stable.
 			 */
 			nbblocks = first_block + data_blocks;
-			for(int iter = 0; iter < 20; iter++)
+			for(iter = 0; iter < 128; iter++)
 			{
 				unsigned long prev_nbblocks = nbblocks;
+				if(nbblocks > INT_MAX)
+					error_msg_and_die("requested image is too large");
+				nbinodes = inodes_for_ratio(nbblocks, bytes_per_inode, nbinodes);
 				nbgroups = (nbblocks - first_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
 				{
-					unsigned long required_inodes = nbinodes == -1 ? stats.ninodes :
-						(unsigned long)nbinodes;
+					unsigned long required_inodes = nbinodes;
 					uint32 inode_groups = (required_inodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
 					if(nbgroups < inode_groups) nbgroups = inode_groups;
 				}
-				if(nbinodes == -1)
-					nbinodes_per_group = rndup((stats.ninodes + nbgroups - 1) / nbgroups,
-								   (BLOCKSIZE / sizeof(inode)));
-				else
-					nbinodes_per_group = rndup((nbinodes + nbgroups - 1) / nbgroups,
-								   (BLOCKSIZE / sizeof(inode)));
+				nbinodes_per_group = rndup((nbinodes + nbgroups - 1) / nbgroups,
+							   (BLOCKSIZE / sizeof(inode)));
 				if(nbinodes_per_group < 16)
 					nbinodes_per_group = 16;
 				gdsz = rndup(nbgroups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
@@ -5143,8 +5164,9 @@ main(int argc, char **argv)
 						if(group_has_super(g))
 							total_overhead += 1 /*sb*/ + gdsz + resize_blocks;
 					}
-				nbblocks = first_block + data_blocks + total_overhead;
+					nbblocks = first_block + data_blocks + total_overhead;
 				}
+				if(nbblocks < 8) nbblocks = 8;
 				if(journal_blocks && nbblocks < 2 * journal_blocks)
 					nbblocks = 2 * journal_blocks;
 				if(nbblocks == prev_nbblocks)
@@ -5152,6 +5174,8 @@ main(int argc, char **argv)
 			}
 			if(nbblocks > INT_MAX)
 				error_msg_and_die("requested image is too large");
+			if(iter == 128)
+				error_msg_and_die("automatic sizing did not converge; increase -i or specify -b");
 		}
 		else
 		{
@@ -5161,29 +5185,24 @@ main(int argc, char **argv)
 			uint32 nbinodes_per_group;
 			unsigned long data_blocks = stats.nblocks;
 			unsigned long minimum_blocks;
+			nbinodes = inodes_for_ratio(nbblocks, bytes_per_inode, nbinodes);
 
 			/* lost+found */
 			if(reserved_frac > 0)
 			{
 				data_blocks += calc_file_alloc_blocks(16 * BLOCKSIZE);
-				stats.ninodes++;
 			}
 
 			data_blocks += (unsigned long)(data_blocks * reserved_frac);
 
 			nbgroups = (nbblocks - first_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
 			{
-				unsigned long required_inodes = nbinodes == -1 ? stats.ninodes :
-					(unsigned long)nbinodes;
+				unsigned long required_inodes = nbinodes;
 				uint32 inode_groups = (required_inodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
 				if(nbgroups < inode_groups) nbgroups = inode_groups;
 			}
-			if(nbinodes == -1)
-				nbinodes_per_group = rndup((stats.ninodes + nbgroups - 1) / nbgroups,
-							   (BLOCKSIZE / sizeof(inode)));
-			else
-				nbinodes_per_group = rndup((nbinodes + nbgroups - 1) / nbgroups,
-							   (BLOCKSIZE / sizeof(inode)));
+			nbinodes_per_group = rndup((nbinodes + nbgroups - 1) / nbgroups,
+						   (BLOCKSIZE / sizeof(inode)));
 			if(nbinodes_per_group < 16)
 				nbinodes_per_group = 16;
 			gdsz = rndup(nbgroups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
@@ -5206,20 +5225,6 @@ main(int argc, char **argv)
 
 		nbresrvd = nbblocks * reserved_frac;
 
-		if(nbinodes == -1)
-			nbinodes = stats.ninodes;
-		else
-			if(stats.ninodes > (unsigned long)nbinodes)
-			{
-				fprintf(stderr, "number of inodes too low, increasing to %ld\n", stats.ninodes);
-				nbinodes = stats.ninodes;
-			}
-
-		if(bytes_per_inode != -1) {
-			int tmp_nbinodes = nbblocks * BLOCKSIZE / bytes_per_inode;
-			if(tmp_nbinodes > nbinodes)
-				nbinodes = tmp_nbinodes;
-		}
 		if(fs_timestamp == -1 && !normalize_time) {
 			char *source_date_epoch = getenv("SOURCE_DATE_EPOCH");
 			if (source_date_epoch == NULL) {

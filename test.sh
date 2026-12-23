@@ -210,6 +210,17 @@ done
 if ./genext2fs -b 100 -r 1 "$test_img" 2>/dev/null; then exit 1; fi
 gen_cleanup
 
+gen_setup
+for i in $(seq 1 100); do : > "$test_dir/file$i"; done
+echo "Testing inode accounting before automatic block sizing"
+./genext2fs -m 0 -N 16 -d "$test_dir" "$test_img"
+e2fsck -fn "$test_img"
+./genext2fs -m 0 -r 1000 -i 4096 -d "$test_dir" "$test_img"
+e2fsck -fn "$test_img"
+free=$(dumpe2fs -h "$test_img" 2>/dev/null | sed -n 's/^Free blocks: *//p')
+[ "$free" -ge 1000 ]
+gen_cleanup
+
 echo "Testing timestamp normalization"
 gen_setup
 mkdir "$test_dir/tree"

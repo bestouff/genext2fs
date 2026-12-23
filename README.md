@@ -33,6 +33,7 @@ OPTIONS
 **-x, --starting-image image**
 
 Use this image as a starting point.
+Its block size is read from the superblock and overrides `-B`.
 
 **-d, --root directory[:path]**
 
@@ -86,10 +87,11 @@ Set the volume label for the filesystem.
 
 Used to calculate the minimum number of inodes from the available blocks.
 Inodes are computed by multiplying the number of blocks (`-b`) by the blocksize
-(1024) and dividing that by the **ratio** given in this option. If the result
-is larger, then the number of required inodes counted from the input or the
+(`-B`, default 1024) and dividing that by the **ratio** given in this option. If the result
+is larger than the number of required inodes counted from the input or the
 minimum number of inodes from the `-N` option, then the value computed by
-this option is used.
+this option is used. The ratio must exceed the 128-byte inode size.
+Automatic sizing includes the inode tables required by this ratio.
 
 **-m, --reserved-percentage N**
 

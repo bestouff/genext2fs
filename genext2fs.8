@@ -2,7 +2,7 @@
 .\" First parameter, NAME, should be all caps
 .\" Second parameter, SECTION, should be 1-8, maybe w/ subsection
 .\" other parameters are allowed: see man(7), man(1)
-.TH GENEXT2FS 8 "August 19, 2006"
+.TH GENEXT2FS 8 "December 23, 2026"
 .\" Please adjust this date whenever revising the manpage.
 .\"
 .\" Some roff macros, for reference:
@@ -89,6 +89,8 @@ Set the volume label for the filesystem.
 .TP
 .BI "\-i, \-\-bytes\-per\-inode ratio"
 Used to calculate the maximum number of inodes from the available blocks.
+The ratio must be greater than the 128-byte inode size. Automatic block
+sizing includes the inode tables required by this ratio.
 .TP
 .BI "\-m, \-\-reserved\-percentage N"
 Number of reserved blocks as a percentage of size. Reserving 0 blocks will prevent creation of the "lost+found" directory.
