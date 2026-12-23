@@ -3552,9 +3552,12 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 			{
 				char *dname;
 				unsigned long i;
-				unsigned len;
-				len = strlen(name) + 10;
-				dname = malloc(len + 1);
+				size_t len;
+				/* %lu needs up to 20 digits plus the NUL. */
+				len = strlen(name) + 20 + 1;
+				dname = malloc(len);
+				if(!dname)
+					error_msg_and_die("out of memory creating device names");
 				for(i = start; i < count; i++)
 				{
 					uint32 oldnod;
