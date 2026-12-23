@@ -408,6 +408,24 @@ debugfs -R 'stat /f' "$test_dir/out.img" 2>/dev/null | grep -q 'Size: 6'
 echo "  -x to stdout: PASS"
 gen_cleanup
 
+# A free inode reused from a starting image must be fully reinitialised;
+# stale i_links_count/i_block[] previously corrupted live blocks.
+echo "Testing reused inode initialisation"
+gen_setup
+./genext2fs -B 1024 -b 100 -N 32 -m 0 -f "$test_dir/start.img"
+rootblk=$(debugfs -R 'stat /' "$test_dir/start.img" 2>/dev/null | sed -n 's/^ *(0):\([0-9]*\).*/\1/p')
+# Poison the first free inode (11): stale link count and a block pointer
+# at the root directory block. Reuse without clearing frees that live block.
+debugfs -w -R 'set_inode_field <11> links_count 7' "$test_dir/start.img" > /dev/null 2>&1
+debugfs -w -R "set_inode_field <11> block[0] $rootblk" "$test_dir/start.img" > /dev/null 2>&1
+mkdir "$test_dir/add"
+echo newcontent > "$test_dir/add/newfile"
+./genext2fs -x "$test_dir/start.img" -d "$test_dir/add" "$test_img" > /dev/null 2>&1
+e2fsck -fn "$test_img"
+debugfs -R 'stat /newfile' "$test_img" 2>/dev/null | grep -q 'Links: 1'
+echo "  reused inode initialisation: PASS"
+gen_cleanup
+
 # Without -f/-t, entries added to a starting image used ctime 0xffffffff.
 echo "Testing default timestamp when updating a starting image"
 gen_setup
