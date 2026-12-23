@@ -4977,8 +4977,6 @@ showhelp(void)
 #define MAX_DOPT 128
 #define MAX_GOPT 128
 
-#define MAX_FILENAME 255
-
 extern char* optarg;
 extern int optind, opterr, optopt;
 
@@ -5484,20 +5482,28 @@ main(int argc, char **argv)
 	for(i = 0; i < gidx; i++)
 	{
 		uint32 nod;
-		char fname[MAX_FILENAME];
-		char *p;
+		char *fname, *p;
+		size_t flen;
 		FILE *fh;
 		nod_info *ni;
 		if(!(nod = find_path(fs, EXT2_ROOT_INO, gopt[i])))
 			error_msg_and_die("path %s not found in filesystem", gopt[i]);
 		while((p = strchr(gopt[i], '/')))
 			*p = '_';
-		SNPRINTF(fname, MAX_FILENAME-1, "%s.blk", gopt[i]);
+		/* Size the buffer for the full name plus ".blk" and the NUL so
+		 * long paths are neither truncated nor able to overflow the
+		 * (unbounded) portable snprintf fallback. */
+		flen = strlen(gopt[i]) + sizeof(".blk");
+		fname = malloc(flen);
+		if(!fname)
+			error_msg_and_die(memory_exhausted);
+		SNPRINTF(fname, flen, "%s.blk", gopt[i]);
 		fh = xfopen(fname, "wb");
 		fprintf(fh, "%d:", get_nod(fs, nod, &ni)->i_size);
 		put_nod(ni);
 		flist_blocks(fs, nod, fh);
 		fclose(fh);
+		free(fname);
 	}
 	finish_fs(fs);
 	if(strcmp(fsout, "-") == 0)

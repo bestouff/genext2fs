@@ -477,6 +477,28 @@ debugfs -R 'stat /a/b/f' "$test_img" 2>/dev/null | grep -q 'Inode:'
 echo "  repeated slashes: PASS"
 gen_cleanup
 
+# A long -g path must produce the full ".blk" filename, not a truncated one
+# (the old fixed 255-byte buffer plus a too-small snprintf size truncated it,
+# and the portable vsprintf fallback could overflow the stack).
+echo "Testing -g long path block-map filename"
+gen_setup
+longname=$(printf 'a%.0s' $(seq 1 200))
+mkdir "$test_dir/src"
+echo x > "$test_dir/src/$longname"
+./genext2fs -B 1024 -b 100 -N 32 -m 0 -f -d "$test_dir/src" "$test_img" > /dev/null 2>&1
+rm -f ./*.blk
+./genext2fs -x "$test_img" -g "/$longname" out.img > /dev/null 2>&1
+# leading '/' becomes '_'; the .blk file is written to the current directory
+blk=$(ls ./*.blk 2>/dev/null | head -1)
+rm -f ./*.blk out.img
+if [ -z "$blk" ]; then echo "  -g long path: FAIL (no .blk created)"; exit 1; fi
+case "$blk" in
+	*.blk) ;;
+	*) echo "  -g long path: FAIL (truncated suffix: $blk)"; exit 1;;
+esac
+echo "  -g long path: PASS"
+gen_cleanup
+
 # Extending a directory that has an xattr block used to drop the xattr
 # block from i_blocks, so later walks stopped a block early and fsck
 # reported errors. Requires host xattr support.
