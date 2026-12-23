@@ -139,6 +139,12 @@ Squash permissions of inodes added using the -d option. Analogous to
 Copy extended attributes from source files into the filesystem image.
 By default, extended attributes are not copied.
 .TP
+.BI "\-F, \-\-filetype"
+Store file types in directory entries (the ext2 filetype feature), allowing
+readdir() to return meaningful d_type values. With \fB-x\fP, convert existing
+directory entries too. Starting images that already use filetype retain it
+without this option. New images omit the feature by default.
+.TP
 .BI "\-v, \-\-verbose"
 Print resulting filesystem structure.
 .TP

@@ -119,6 +119,12 @@ Add free space to an automatically sized image, for example `-r 100` or
 Use `-N` or `-i` for additional inodes. Cannot be combined with `-x` or
 a positive `-b`.
 
+**-F, --filetype**
+
+Store file types in directory entries so `readdir()` can return `d_type`.
+Also converts existing entries when used with `-x`. Images that already
+have the feature keep it when loaded.
+
 **-u, --uid uid** / **-G, --gid gid**
 
 Override the numeric owner and group independently, including 32-bit IDs.

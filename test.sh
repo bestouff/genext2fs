@@ -243,6 +243,40 @@ for option in -u -G; do
 done
 gen_cleanup
 
+echo "Testing directory-entry file types and starting-image conversion"
+gen_setup
+mkdir "$test_dir/tree" "$test_dir/tree/subdir"
+echo content > "$test_dir/tree/file"
+ln "$test_dir/tree/file" "$test_dir/tree/hardlink"
+ln -s file "$test_dir/tree/link"
+cat > "$test_dir/devices" <<'EOF'
+/fifo p 600 0 0
+/socket s 600 0 0
+/char c 600 0 0 1 3
+/block b 600 0 0 7 0
+EOF
+for blocksz in 1024 2048 4096; do
+	./genext2fs -B "$blocksz" -b 100 -N 40 -f -d "$test_dir/tree" -D "$test_dir/devices" "$test_dir/base.img"
+	for mode in new convert; do
+		if [ "$mode" = new ]; then
+			./genext2fs -B "$blocksz" -b 100 -N 40 -F -f -d "$test_dir/tree" -D "$test_dir/devices" "$test_img"
+		else
+			./genext2fs -B "$blocksz" -F -x "$test_dir/base.img" "$test_img"
+		fi
+		e2fsck -fn "$test_img"
+		debugfs -R 'ls -l /' "$test_img" > "$test_dir/list" 2>/dev/null
+		for pair in 'file:1' 'hardlink:1' 'subdir:2' 'char:3' 'block:4' 'fifo:5' 'socket:6' 'link:7'; do
+			grep -q "(${pair#*:}).* ${pair%:*}\$" "$test_dir/list"
+		done
+	done
+	# A typed starting image must keep its feature and type new entries.
+	echo '/added f 600 0 0' > "$test_dir/added"
+	./genext2fs -B "$blocksz" -x "$test_img" -D "$test_dir/added" "$test_dir/updated.img"
+	e2fsck -fn "$test_dir/updated.img"
+	debugfs -R 'ls -l /' "$test_dir/updated.img" 2>/dev/null | grep -q '(1).* added$'
+done
+gen_cleanup
+
 # Extended attribute tests - skip if setfattr/getfattr not available
 if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; then
 	echo "Testing extended attributes (xattr) support"

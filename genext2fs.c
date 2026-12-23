@@ -610,6 +610,7 @@ is_blk_empty(uint8 *b)
 #define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER	0x0001
 #define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	0x0002
 #define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
+#define EXT2_FEATURE_INCOMPAT_FILETYPE		0x0002
 
 // extended attributes on-disk structures
 
@@ -685,7 +686,8 @@ struct ext2_xattr_entry {
 #define directory_decl \
 	udecl32(d_inode)               /* Inode entry */ \
 	udecl16(d_rec_len)             /* Total size on record */ \
-	udecl16(d_name_len)            /* Size of entry name */
+	udecl8(d_name_len)             /* Size of entry name (at most 255) */ \
+	udecl8(d_file_type)            /* Zero unless FILETYPE is enabled */
 
 #define decl8(x) int8 x;
 #define udecl8(x) uint8 x;
@@ -1403,6 +1405,27 @@ put_dir(dirwalker *dw)
 		put_blk(dw->bi);
 }
 
+static uint8
+inode_file_type(filesystem *fs, uint32 nod)
+{
+	nod_info *ni;
+	uint16 mode;
+	if(!nod || !(fs->sb->s_feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE))
+		return 0;
+	mode = get_nod(fs, nod, &ni)->i_mode & FM_IFMT;
+	put_nod(ni);
+	switch(mode) {
+	case FM_IFREG: return 1;
+	case FM_IFDIR: return 2;
+	case FM_IFCHR: return 3;
+	case FM_IFBLK: return 4;
+	case FM_IFIFO: return 5;
+	case FM_IFSOCK: return 6;
+	case FM_IFLNK: return 7;
+	default: return 0;
+	}
+}
+
 // Create a new directory block with the given inode as it's destination
 // and append it to the current dirwalker.
 static directory *
@@ -1417,6 +1440,7 @@ new_dir(filesystem *fs, uint32 dnod, const char *name, int nlen, dirwalker *dw)
 	dw->need_flush = 1;
 	d = &dw->d;
 	d->d_inode = dnod;
+	d->d_file_type = inode_file_type(fs, dnod);
 	d->d_rec_len = BLOCKSIZE;
 	d->d_name_len = nlen;
 	strncpy(((char *) dw->last_d) + sizeof(directory), name, nlen);
@@ -1442,6 +1466,7 @@ shrink_dir(dirwalker *dw, uint32 nod, const char *name, int nlen)
 	dw->last_d = dw->last_d + preclen;
 	d->d_rec_len = reclen;
 	d->d_inode = nod;
+	d->d_file_type = inode_file_type(dw->fs, nod);
 	d->d_name_len = nlen;
 	strncpy(((char *) dw->last_d) + sizeof(directory), name, nlen);
 
@@ -2007,7 +2032,7 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 		error_msg_and_die("bad name '%s' (contains a slash)", name);
 	nlen = strlen(name);
 	reclen = sizeof(directory) + rndup(nlen, 4);
-	if(reclen > BLOCKSIZE)
+	if(nlen > 255 || reclen > BLOCKSIZE)
 		error_msg_and_die("bad name '%s' (too long)", name);
 	init_bw(&bw);
 	lbw = bw;
@@ -2020,6 +2045,7 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 			if((!d->d_inode) && (d->d_rec_len >= reclen))
 			{
 				d->d_inode = nod;
+				d->d_file_type = inode_file_type(fs, nod);
 				node = get_nod(fs, nod, &ni);
 				dir_set_name(&dw, name, nlen);
 				put_dir(&dw);
@@ -2056,6 +2082,39 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 	pnode->i_size += BLOCKSIZE;
 out:
 	put_nod(dni);
+}
+
+/* Convert existing entries as well as enabling typed entries for new files. */
+static void
+enable_filetype(filesystem *fs)
+{
+	uint32 nod;
+	if(fs->sb->s_feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE) return;
+	fs->sb->s_feature_incompat |= EXT2_FEATURE_INCOMPAT_FILETYPE;
+	for(nod = EXT2_ROOT_INO; nod <= fs->sb->s_inodes_count; nod++) {
+		blk_info *bi;
+		gd_info *gi;
+		nod_info *ni;
+		inode *node;
+		uint32 blocks;
+		blockwalker bw;
+		int in_use = allocated(GRP_GET_INODE_BITMAP(fs, nod, &bi, &gi), GRP_IBM_OFFSET(fs, nod));
+		GRP_PUT_INODE_BITMAP(bi, gi);
+		if(!in_use) continue;
+		node = get_nod(fs, nod, &ni);
+		blocks = (node->i_mode & FM_IFMT) == FM_IFDIR ? node->i_size / BLOCKSIZE : 0;
+		put_nod(ni);
+		init_bw(&bw);
+		while(blocks--) {
+			uint32 bk = walk_bw(fs, nod, &bw, NULL, 0);
+			dirwalker dw;
+			directory *entry;
+			if(!bk || bk == WALK_END) error_msg_and_die("invalid directory inode %u", nod);
+			for(entry = get_dir(fs, bk, &dw); entry; entry = next_dir(&dw))
+				entry->d_file_type = inode_file_type(fs, entry->d_inode);
+			put_dir(&dw);
+		}
+	}
 }
 
 // find an entry in a directory
@@ -3989,7 +4048,7 @@ load_fs(FILE *fh, int swapit, char *fname)
 		if (fs->sb->s_feature_compat
 		    & ~EXT2_FEATURE_COMPAT_EXT_ATTR)
 			error_msg_and_die("Unsupported compat features");
-		if (fs->sb->s_feature_incompat)
+		if (fs->sb->s_feature_incompat & ~EXT2_FEATURE_INCOMPAT_FILETYPE)
 			error_msg_and_die("Unsupported incompat features");
 		if (fs->sb->s_feature_ro_compat
 		    & ~(EXT2_FEATURE_RO_COMPAT_LARGE_FILE
@@ -4534,6 +4593,7 @@ showhelp(void)
 	"  -G, --gid <gid>                  Override the group of created or updated entries.\n"
 	"  -P, --squash-perms                Squash permissions on all files.\n"
 	"  -X, --xattrs                      Copy extended attributes from source files.\n"
+	"  -F, --filetype                    Store file types in directory entries.\n"
 	"  -h, --help\n"
 	"  -V, --version\n"
 	"  -v, --verbose\n\n"
@@ -4600,6 +4660,7 @@ main(int argc, char **argv)
 	int squash_uids = 0;
 	int squash_perms = 0;
 	int copy_xattrs = 0;
+	int filetype = 0;
 	uint16 endian = 1;
 	int bigendian = !*(char*)&endian;
 	char *volumelabel = NULL;
@@ -4635,6 +4696,7 @@ main(int argc, char **argv)
 	  { "gid",		required_argument,	NULL, 'G' },
 	  { "squash-perms",	no_argument,		NULL, 'P' },
 	  { "xattrs",		no_argument,		NULL, 'X' },
+	  { "filetype",		no_argument,		NULL, 'F' },
 	  { "help",		no_argument,		NULL, 'h' },
 	  { "version",		no_argument,		NULL, 'V' },
 	  { "verbose",		no_argument,		NULL, 'v' },
@@ -4643,11 +4705,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXFhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:zfqUPXFhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -4734,6 +4796,9 @@ main(int argc, char **argv)
 				break;
 			case 'X':
 				copy_xattrs = 1;
+				break;
+			case 'F':
+				filetype = 1;
 				break;
 			case 'h':
 				showhelp();
@@ -4955,6 +5020,8 @@ main(int argc, char **argv)
 			     fs_timestamp, creator_os, bigendian, fsout);
 		fs_upgrade_rev1_largefile(fs);
 	}
+	if(filetype)
+		enable_filetype(fs);
 	if (volumelabel != NULL)
 		strncpy((char *)fs->sb->s_volume_name, volumelabel,
 			sizeof(fs->sb->s_volume_name));
