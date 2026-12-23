@@ -2008,7 +2008,10 @@ walk_bw(filesystem *fs, uint32 nod, blockwalker *bw, int32 *create, uint32 hole)
 		GRP_PUT_BLOCK_BITMAP(bi, gi);
 	}
 	if(extend)
-		inod->i_blocks = bw->bnum * INOBLK;
+		/* bw->bnum counts only data and indirect blocks; keep the
+		 * external xattr block (subtracted at the walk endpoint above)
+		 * in i_blocks so later walks stop at the right block. */
+		inod->i_blocks = bw->bnum * INOBLK + (inod->i_file_acl ? INOBLK : 0);
 	put_nod(ni);
 	return bk;
 }

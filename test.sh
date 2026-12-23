@@ -455,6 +455,29 @@ grep -q 'cannot read a directory from stdin' "$test_dir/log"
 echo "  -d - rejection: PASS"
 gen_cleanup
 
+# Extending a directory that has an xattr block used to drop the xattr
+# block from i_blocks, so later walks stopped a block early and fsck
+# reported errors. Requires host xattr support.
+echo "Testing directory growth with an xattr block"
+gen_setup
+if command -v setfattr >/dev/null 2>&1 && setfattr -n user.t -v v "$test_dir" 2>/dev/null; then
+	mkdir -p "$test_dir/tree/sub"
+	setfattr -n user.dirattr -v dirval "$test_dir/tree/sub"
+	for i in 1 2 3; do echo "f$i" > "$test_dir/tree/sub/file$i"; done
+	./genext2fs -B 1024 -m 0 -N 64 -b 300 -f -X -d "$test_dir/tree" "$test_dir/stage1.img" > /dev/null 2>&1
+	mkdir -p "$test_dir/more/sub"
+	for i in $(seq 1 40); do echo x > "$test_dir/more/sub/$(printf 'longfilename%03d' $i)"; done
+	./genext2fs -x "$test_dir/stage1.img" -d "$test_dir/more/sub:/sub" "$test_img" > /dev/null 2>&1
+	e2fsck -fn "$test_img"
+	# 2 data blocks + 1 xattr block = 3 blocks = 6 sectors (1024-byte blocks)
+	debugfs -R 'stat /sub' "$test_img" 2>/dev/null | grep -q 'Blockcount: 6'
+	debugfs -R 'stat /sub/longfilename040' "$test_img" 2>/dev/null | grep -q 'Inode:'
+	echo "  directory growth with xattr: PASS"
+else
+	echo "  directory growth with xattr: SKIP (no host xattr support)"
+fi
+gen_cleanup
+
 # Without -f/-t, entries added to a starting image used ctime 0xffffffff.
 echo "Testing default timestamp when updating a starting image"
 gen_setup
