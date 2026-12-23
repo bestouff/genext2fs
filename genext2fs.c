@@ -1642,6 +1642,7 @@ static void
 free_blk(filesystem *fs, uint32 bk)
 {
 	uint32 grp;
+	block bitmap;
 	blk_info *bi;
 	gd_info *gi;
 	groupdescriptor *gd;
@@ -1654,7 +1655,10 @@ free_blk(filesystem *fs, uint32 bk)
 	grp = bk / fs->sb->s_blocks_per_group;
 	bk %= fs->sb->s_blocks_per_group;
 	gd = get_gd(fs, grp, &gi);
-	deallocate(GRP_GET_GROUP_BBM(fs, gd, &bi), bk + 1);
+	bitmap = GRP_GET_GROUP_BBM(fs, gd, &bi);
+	if(!allocated(bitmap, bk + 1))
+		error_msg_and_die("attempt to free an unallocated block in group %u", grp);
+	deallocate(bitmap, bk + 1);
 	GRP_PUT_GROUP_BBM(bi);
 	gd->bg_free_blocks_count++;
 	put_gd(gi);

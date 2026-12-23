@@ -76,7 +76,16 @@ main(int argc, char **argv)
 {
 	app_name = argv[0];
 	blocksize = 1024;
-	if(argc > 1) bad_xattr(!strcmp(argv[1], "truncated-xattr"));
+	if(argc > 1) {
+		if(!strcmp(argv[1], "double-free")) {
+			filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
+			uint32 bk = alloc_blk(fs, EXT2_ROOT_INO);
+			free_blk(fs, bk);
+			free_blk(fs, bk);
+			abort();
+		}
+		bad_xattr(!strcmp(argv[1], "truncated-xattr"));
+	}
 	test_xattr_swap();
 	test_finish_swap();
 	{
