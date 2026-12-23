@@ -2318,7 +2318,7 @@ swab32_into(uint32 *dst, uint8 *src, size_t n)
 
 // make a symlink
 static uint32
-mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, uint8 *b, uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
+mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, const uint8 *b, uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
 {
 	uint32 nod = mknod_fs(fs, parent_nod, name, FM_IFLNK | FM_IRWXU | FM_IRWXG | FM_IRWXO, uid, gid, 0, 0, ctime, mtime);
 	nod_info *ni;
@@ -2328,13 +2328,26 @@ mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, uint
 	inode_pos_init(fs, &ipos, nod, INODE_POS_TRUNCATE, NULL);
 	node->i_size = size;
 
-	if (size < 4 * (EXT2_TIND_BLOCK + 1))
+	if (size < sizeof(node->i_block)) {
+		uint8 target[sizeof(node->i_block)] = {0};
+		memcpy(target, b, size);
 		if (fs->swapit)
-			swab32_into(node->i_block, b, EXT2_TIND_BLOCK + 1);
+			swab32_into(node->i_block, target, EXT2_TIND_BLOCK + 1);
 		else
-			memcpy(node->i_block, b, 4 * (EXT2_TIND_BLOCK + 1));
-	else
-		extend_inode_blk(fs, &ipos, b, rndup(size, BLOCKSIZE) / BLOCKSIZE);
+			memcpy(node->i_block, target, sizeof(target));
+	} else {
+		uint8 *buffer = get_workblk();
+		size_t offset = 0;
+		/* Callers provide only size bytes, not a block-padded buffer. */
+		while(offset < size) {
+			size_t bytes = MIN(size - offset, BLOCKSIZE);
+			memset(buffer, 0, BLOCKSIZE);
+			memcpy(buffer, b + offset, bytes);
+			extend_inode_blk(fs, &ipos, buffer, 1);
+			offset += bytes;
+		}
+		free_workblk(buffer);
+	}
 
 	inode_pos_finish(fs, &ipos);
 	put_nod(ni);
@@ -3083,7 +3096,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					if(has_longlink)
 						mklink_fs(fs, nod, name, strlen(longlink), (uint8*)longlink, uid, gid, ctime, mtime);
 					else
-						mklink_fs(fs, nod, name, strlen(tarhead->linkedname), (uint8*)tarhead->linkedname, uid, gid, ctime, mtime);
+						mklink_fs(fs, nod, name, strnlen(tarhead->linkedname, sizeof(tarhead->linkedname)), (uint8*)tarhead->linkedname, uid, gid, ctime, mtime);
 					has_longlink = 0;
 					fseek(fh, filesize + padding, SEEK_CUR);
 					break;

@@ -171,6 +171,28 @@ for blocksz in 1024 2048 4096; do
 done
 gen_cleanup
 
+echo "Testing tar symlink contents and full-width link fields"
+gen_setup
+mkdir "$test_dir/tree"
+for length in 60 90 100 600; do
+	target=$(printf "%${length}s" '' | tr ' ' x)
+	ln -s "$target" "$test_dir/tree/link$length"
+done
+tar --format=gnu -cf "$test_dir/links.tar" -C "$test_dir/tree" .
+./genext2fs -m 0 -f -a "$test_dir/links.tar" "$test_img"
+e2fsck -fn "$test_img"
+for length in 60 90 100 600; do
+	target=$(printf "%${length}s" '' | tr ' ' x)
+	[ "$(debugfs -R "cat /link$length" "$test_img" 2>/dev/null)" = "$target" ]
+done
+# A full USTAR link field has no terminating NUL.
+tar --format=ustar -cf "$test_dir/links.tar" -C "$test_dir/tree" link100
+./genext2fs -m 0 -f -a "$test_dir/links.tar" "$test_img"
+e2fsck -fn "$test_img"
+target=$(printf '%100s' '' | tr ' ' x)
+[ "$(debugfs -R 'cat /link100' "$test_img" 2>/dev/null)" = "$target" ]
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null
