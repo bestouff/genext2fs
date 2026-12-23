@@ -4901,7 +4901,7 @@ showhelp(void)
 	"  -a, --tarball <file>[:path]       Copy from a tar archive into path (or root)\n"
 	"  -B, --block-size <bytes>\n"
 	"  -b, --size-in-blocks <blocks>\n"
-	"  -r, --extra-blocks <blocks|N%>    Add free space to an automatically sized image.\n"
+	"  -r, --extra-blocks <blocks|N%%>    Add free space to an automatically sized image.\n"
 	"  -i, --bytes-per-inode <bytes per inode>\n"
 	"  -N, --number-of-inodes <number of inodes>\n"
 	"  -L, --volume-label <string>\n"

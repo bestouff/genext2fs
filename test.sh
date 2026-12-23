@@ -11,6 +11,9 @@
 
 set -e
 
+echo "Testing help percentage syntax"
+./genext2fs -h 2>&1 | grep -q '<blocks|N%>'
+
 origin_dir="$(dirname "$(realpath "$0")")"
 . $origin_dir/test-gen.lib
 
