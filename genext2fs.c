@@ -4872,6 +4872,8 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 					fclose(fh);
 				break;
 			case FSLAYER_DIR:
+				if(strcmp(fslayers[i].path, "-") == 0)
+					error_msg_and_die("cannot read a directory from stdin");
 				if((st.st_mode & S_IFMT) != S_IFDIR)
 					error_msg_and_die("%s should be a directory", fslayers[i].path);
 				if(fs)
