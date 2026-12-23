@@ -174,14 +174,16 @@ gen_cleanup
 echo "Testing tar symlink contents and full-width link fields"
 gen_setup
 mkdir "$test_dir/tree"
-for length in 60 90 100 600; do
+# 1023 is the largest target a 1K block can hold, and 1024 is an
+# exact block multiple that must be rejected rather than overflow.
+for length in 60 90 100 600 1023; do
 	target=$(printf "%${length}s" '' | tr ' ' x)
 	ln -s "$target" "$test_dir/tree/link$length"
 done
 tar --format=gnu -cf "$test_dir/links.tar" -C "$test_dir/tree" .
 ./genext2fs -m 0 -f -a "$test_dir/links.tar" "$test_img"
 e2fsck -fn "$test_img"
-for length in 60 90 100 600; do
+for length in 60 90 100 600 1023; do
 	target=$(printf "%${length}s" '' | tr ' ' x)
 	[ "$(debugfs -R "cat /link$length" "$test_img" 2>/dev/null)" = "$target" ]
 done
@@ -191,6 +193,14 @@ tar --format=ustar -cf "$test_dir/links.tar" -C "$test_dir/tree" link100
 e2fsck -fn "$test_img"
 target=$(printf '%100s' '' | tr ' ' x)
 [ "$(debugfs -R 'cat /link100' "$test_img" 2>/dev/null)" = "$target" ]
+# An over-long target cannot be represented and must be rejected.
+rm -f "$test_dir/tree/link60" "$test_dir/tree/link90" "$test_dir/tree/link100" "$test_dir/tree/link600" "$test_dir/tree/link1023"
+ln -s "$(printf '%1024s' '' | tr ' ' x)" "$test_dir/tree/toobig"
+tar --format=gnu -cf "$test_dir/links.tar" -C "$test_dir/tree" .
+if ./genext2fs -m 0 -f -a "$test_dir/links.tar" "$test_img" 2>/dev/null; then
+	echo "over-long symlink was not rejected"
+	exit 1
+fi
 gen_cleanup
 
 echo "Testing extra free blocks with automatic sizing"

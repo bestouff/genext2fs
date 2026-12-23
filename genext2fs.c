@@ -2325,6 +2325,11 @@ mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, cons
 	inode *node = get_nod(fs, nod, &ni);
 	inode_pos ipos;
 
+	/* A slow symlink target and its terminator must fit in one block,
+	 * so the target length is limited to BLOCKSIZE - 1. */
+	if(size >= BLOCKSIZE)
+		error_msg_and_die("symlink target '%s' too long (%zu bytes, maximum %d)", name, size, BLOCKSIZE - 1);
+
 	inode_pos_init(fs, &ipos, nod, INODE_POS_TRUNCATE, NULL);
 	node->i_size = size;
 
