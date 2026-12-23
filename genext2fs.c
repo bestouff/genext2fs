@@ -3010,8 +3010,13 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		}
 		if(checksum != signed_checksum && checksum != unsigned_checksum)
 			error_msg_and_die("tarball corrupted");
-		filesize = OCTAL_READ(tarhead->filesize);
-		padding = rndup(filesize, TAR_BLOCKSIZE) - filesize;
+		{
+			long long raw_size = OCTAL_READ(tarhead->filesize);
+			if (raw_size < 0 || (unsigned long long)raw_size > (unsigned long long)SIZE_MAX)
+				error_msg_and_die("tarball entry has an invalid size");
+			filesize = (size_t)raw_size;
+			padding = (TAR_BLOCKSIZE - filesize % TAR_BLOCKSIZE) % TAR_BLOCKSIZE;
+		}
 		mtime = OCTAL_READ(tarhead->mtime);
 		ctime = fs_timestamp;
 		uid = OCTAL_READ(tarhead->uid);
