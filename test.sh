@@ -330,6 +330,15 @@ e2fsck -fn "$test_img"
 debugfs -R 'stat /hard' "$test_img" 2>/dev/null | grep -q 'Links: 2'
 debugfs -R 'stat /sym' "$test_img" 2>/dev/null | grep -q 'Fast link dest: "short"'
 echo "  USTAR prefix and GNU K long hardlink: PASS"
+# A full-width 100-byte linkedname field is not NUL-terminated; it must not
+# absorb the following header bytes.
+echo 'H4sICJ8kLGsCA2Z1bGx3aWR0aF9oYXJkLnRhcgDt1DEOwjAMBVAfJUdIojZcJBeoxMBcQOL4VGJB
+XZhaCeW9xV9ePH33fry8adMU+WM/N+Urb/vaammRcpzgeX8sa0oxqFcwstuyXo++8bv/u1wveZ4j
+lRN+Ux+8/wAAAAAAAAAA/Lc35jwxPAAoAAA=' | base64 -d | gzip -dc > "$test_dir/fullwidth.tar"
+./genext2fs -B 1024 -m 0 -b 300 -N 64 -f -a "$test_dir/fullwidth.tar" "$test_img"
+e2fsck -fn "$test_img"
+debugfs -R 'stat /hard' "$test_img" 2>/dev/null | grep -q 'Links: 2'
+echo "  full-width hardlink target: PASS"
 gen_cleanup
 
 # Repeating -d/-D/-a or -g beyond the fixed option arrays used to

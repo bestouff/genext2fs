@@ -3155,10 +3155,19 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					break;
 				case '1':
 				{
-					const char *target = use_longlink ? longlink : tarhead->linkedname;
-					if(!(hlnod = find_path(fs, this_nod, target)))
+					/* linkedname is a fixed-width field and is not
+					 * necessarily NUL-terminated; bound the copy. */
+					char target[sizeof(tarhead->linkedname) + 1];
+					const char *linktarget = longlink;
+					if(!use_longlink) {
+						size_t tlen = strnlen(tarhead->linkedname, sizeof(tarhead->linkedname));
+						memcpy(target, tarhead->linkedname, tlen);
+						target[tlen] = '\0';
+						linktarget = target;
+					}
+					if(!(hlnod = find_path(fs, this_nod, linktarget)))
 					{
-						error_msg("tarball entry %s skipped: can't find hardlink destination '%s' to create '%s''", path, target, name);
+						error_msg("tarball entry %s skipped: can't find hardlink destination '%s' to create '%s''", path, linktarget, name);
 						fseek(fh, filesize + padding, SEEK_CUR);
 						continue;
 					}
