@@ -747,7 +747,8 @@ typedef struct
 #define HDLINK_CNT   16
 struct hdlink_s
 {
-	uint32	src_inode;
+	dev_t	src_device;
+	ino_t	src_inode;
 	uint32	dst_nod;
 };
 
@@ -966,13 +967,14 @@ xstrdup(const char *s)
 	return t;
 }
 
-int
-is_hardlink(filesystem *fs, ino_t inode)
+static int
+is_hardlink(filesystem *fs, dev_t device, ino_t inode)
 {
 	int i;
 
 	for(i = 0; i < fs->hdlinks.count; i++) {
-		if(fs->hdlinks.hdl[i].src_inode == inode)
+		if(fs->hdlinks.hdl[i].src_device == device &&
+		   fs->hdlinks.hdl[i].src_inode == inode)
 			return i;
 	}
 	return -1;
@@ -3611,7 +3613,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 			save_nod = 0;
 			/* Check for hardlinks */
 			if (!S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_nlink > 1) {
-				int32 hdlink = is_hardlink(fs, st.st_ino);
+				int32 hdlink = is_hardlink(fs, st.st_dev, st.st_ino);
 				if (hdlink >= 0) {
 					add2dir(fs, this_nod, fs->hdlinks.hdl[hdlink].dst_nod, name);
 					free(dent);
@@ -3681,6 +3683,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 					}
 					fs->hdlink_cnt += HDLINK_CNT;
 				}
+				fs->hdlinks.hdl[fs->hdlinks.count].src_device = st.st_dev;
 				fs->hdlinks.hdl[fs->hdlinks.count].src_inode = st.st_ino;
 				fs->hdlinks.hdl[fs->hdlinks.count].dst_nod = nod;
 				fs->hdlinks.count++;

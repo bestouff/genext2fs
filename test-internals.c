@@ -89,6 +89,16 @@ main(int argc, char **argv)
 	test_xattr_swap();
 	test_finish_swap();
 	{
+		filesystem fs = {0};
+		struct hdlink_s links[] = {{10, 7, 11}, {20, (ino_t)0x100000007ULL, 12}};
+		fs.hdlinks.hdl = links;
+		fs.hdlinks.count = 2;
+		assert(is_hardlink(&fs, 10, 7) == 0);
+		assert(is_hardlink(&fs, 30, 7) == -1);
+		assert(is_hardlink(&fs, 20, links[1].src_inode) == 1);
+		if(sizeof(ino_t) > 4) assert(is_hardlink(&fs, 20, 7) == -1);
+	}
+	{
 		filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
 		uint32 first = alloc_blk(fs, EXT2_ROOT_INO), i;
 		for(i = 0; i < 16; i++) alloc_blk(fs, EXT2_ROOT_INO);
