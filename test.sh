@@ -285,6 +285,29 @@ else
 fi
 gen_cleanup
 
+# An unreadable regular file in a -d tree used to dereference a NULL FILE*.
+echo "Testing unreadable file in a -d tree"
+gen_setup
+echo hi > "$test_dir/f"
+chmod 000 "$test_dir/f"
+if [ "$(id -u)" -eq 0 ]; then
+	echo "  unreadable file: SKIP (running as root)"
+else
+	./genext2fs -B 1024 -b 100 -m 0 -f -d "$test_dir" "$test_img" > "$test_dir/log" 2>&1
+	if ! grep -q 'Unable to open file f' "$test_dir/log"; then
+		cat "$test_dir/log"
+		echo "  unreadable file: FAIL (missing diagnostic)"
+		exit 1
+	fi
+	e2fsck -fn "$test_img"
+	if debugfs -R "stat /f" "$test_img" 2>/dev/null | grep -q 'Inode:'; then
+		echo "  unreadable file: FAIL (unexpected entry)"
+		exit 1
+	fi
+	echo "  unreadable file: PASS"
+fi
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null

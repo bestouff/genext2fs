@@ -957,6 +957,15 @@ vperror_msg(const char *s, va_list p)
 }
 
 static void
+perror_msg(const char *s, ...)
+{
+	va_list p;
+	va_start(p, s);
+	vperror_msg(s, p);
+	va_end(p);
+}
+
+static void
 perror_msg_and_die(const char *s, ...)
 {
 	va_list p;
@@ -3559,7 +3568,12 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 		struct dirent *dent = dents[i];
 		if((!strcmp(dent->d_name, ".")) || (!strcmp(dent->d_name, "..")))
 			continue;
-		lstat(dent->d_name, &st);
+		nod = 0;
+		if(lstat(dent->d_name, &st) < 0) {
+			perror_msg("lstat: %s", dent->d_name);
+			free(dent);
+			continue;
+		}
 		uid = st.st_uid;
 		gid = st.st_gid;
 		ctime = fs_timestamp;
@@ -3678,13 +3692,16 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 					break;
 				case S_IFREG:
 					fh = fopen(dent->d_name, "rb");
-					fseek(fh, 0, SEEK_END);
-					filesize = ftell(fh);
-					rewind(fh);
 					if (!fh) {
-						error_msg("Unable to open file %s", dent->d_name);
+						perror_msg("Unable to open file %s", dent->d_name);
 						break;
 					}
+					if (fseek(fh, 0, SEEK_END) != 0 || (filesize = ftell(fh)) < 0) {
+						perror_msg("Unable to size file %s", dent->d_name);
+						fclose(fh);
+						break;
+					}
+					rewind(fh);
 					nod = mkfile_fs(fs, this_nod, name, mode, fh_read, fh, filesize, uid, gid, ctime, mtime);
 					fclose(fh);
 					break;
@@ -3699,7 +3716,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 				default:
 					error_msg("ignoring entry %s", name);
 			}
-			if (save_nod) {
+			if (save_nod && nod) {
 				if (fs->hdlinks.count == fs->hdlink_cnt) {
 					if ((fs->hdlinks.hdl =
 						 realloc (fs->hdlinks.hdl, (fs->hdlink_cnt + HDLINK_CNT) *
