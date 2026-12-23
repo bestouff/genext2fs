@@ -4002,6 +4002,29 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	gdsz = rndup(nbgroups*sizeof(groupdescriptor),BLOCKSIZE)/BLOCKSIZE;
 	itblsz = nbinodes_per_group * sizeof(inode)/BLOCKSIZE;
 
+	/* Every group must hold its inode table, the block and inode
+	 * bitmaps, and (for superblock groups) the superblock and group
+	 * descriptor copies. Raise the per-group size to cover that, then
+	 * pad the block count to whole groups so the final group is never
+	 * too short for its metadata. */
+	{
+		uint32 min_bpg = 2 + itblsz + 1 + gdsz + resize_blocks;
+		uint32 last_blocks, last_overhead;
+		if(nbblocks_per_group < min_bpg)
+			nbblocks_per_group = rndup(min_bpg, 8);
+		last_blocks = (nbblocks - first_block) % nbblocks_per_group;
+		if(!last_blocks)
+			last_blocks = nbblocks_per_group;
+		last_overhead = 2 + itblsz +
+			(group_has_super(nbgroups - 1) ? 1 + gdsz + resize_blocks : 0);
+		if(last_blocks < last_overhead) {
+			uint32 padded = first_block + nbgroups * nbblocks_per_group;
+			if(padded > INT_MAX)
+				error_msg_and_die("filesystem too large");
+			nbblocks = (int)padded;
+		}
+	}
+
 	/* With sparse_super, only certain groups have sb+gdt backups.
 	 * Compute total overhead by summing per-group overhead.
 	 */

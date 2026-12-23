@@ -715,6 +715,22 @@ fi
 $pass && echo "PASS" || { echo "FAIL"; exit 1; }
 gen_cleanup
 
+# ---- Inode-driven block groups ----
+# A large inode count forces more groups than the block count alone would,
+# and the inode table must still fit in every group.
+echo "Testing inode-driven group geometry"
+gen_setup
+mkdir "$test_dir/tree"
+for i in $(seq 1 100); do : > "$test_dir/tree/f$i"; done
+./genext2fs -B 1024 -m 0 -N 20000 -d "$test_dir/tree" -f "$test_img"
+if e2fsck -fn "$test_img" > /dev/null 2>&1; then
+	echo "  inode-driven groups: PASS"
+else
+	echo "  inode-driven groups: FAIL"
+	exit 1
+fi
+gen_cleanup
+
 # ---- Block sizes 2048/4096 (-B) ----
 # Exercises the corrected GRP_GROUP_OF_BLOCK/GRP_BBM_OFFSET macros and
 # free_blk for filesystems where s_first_data_block == 0.
