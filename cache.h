@@ -101,7 +101,6 @@ cache_flush(listcache *c)
 {
     list_elem *elem, *next;
     cache_link *l;
-    int i;
 
     list_for_each_elem_safe(&c->lru_list, elem, next) {
         l = container_of(elem, cache_link, lru_link);
@@ -112,15 +111,8 @@ cache_flush(listcache *c)
         c->freed(l);
     }
 
-    for (i = 0; i < CACHE_LISTS; i++) {
-        list_for_each_elem_safe(&c->lists[i], elem, next) {
-            l = container_of(elem, cache_link, link);
-            list_del(&l->link);
-            c->entries--;
-            c->freed(l);
-        }
-    }
-
+    /* Active entries still belong to callers. Report them rather than freeing
+     * their storage and making the caller's mismatch check ineffective. */
     return c->entries || c->lru_entries;
 }
 
