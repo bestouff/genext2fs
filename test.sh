@@ -370,6 +370,21 @@ done
 echo "  missing input paths: PASS"
 gen_cleanup
 
+# Without -f/-t, entries added to a starting image used ctime 0xffffffff.
+echo "Testing default timestamp when updating a starting image"
+gen_setup
+./genext2fs -B 1024 -m 0 -N 32 -b 60 -f "$test_dir/start.img"
+mkdir "$test_dir/add"
+echo hi > "$test_dir/add/f"
+SOURCE_DATE_EPOCH=1000000000 ./genext2fs -x "$test_dir/start.img" -d "$test_dir/add" "$test_dir/out.img" > /dev/null 2>&1
+e2fsck -fn "$test_dir/out.img"
+if ! debugfs -R 'stat /f' "$test_dir/out.img" 2>/dev/null | grep -q 'ctime: 0x3b9aca00'; then
+	echo "  default -x timestamp: FAIL"
+	exit 1
+fi
+echo "  default -x timestamp: PASS"
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null

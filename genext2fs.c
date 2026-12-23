@@ -5158,6 +5158,15 @@ main(int argc, char **argv)
 	if (numstdin > 1)
 		error_msg_and_die("only one input can come from stdin");
 
+	if(fs_timestamp == -1) {
+		char *source_date_epoch = getenv("SOURCE_DATE_EPOCH");
+		if (source_date_epoch == NULL) {
+			fs_timestamp = time(NULL);
+		} else {
+			fs_timestamp = strtoll(source_date_epoch, NULL, 10);
+		}
+	}
+
 	if(fsin)
 	{
 		fprintf(stderr, "starting from existing image %s\n", fsin);
@@ -5329,14 +5338,6 @@ main(int argc, char **argv)
 
 		nbresrvd = nbblocks * reserved_frac;
 
-		if(fs_timestamp == -1 && !normalize_time) {
-			char *source_date_epoch = getenv("SOURCE_DATE_EPOCH");
-			if (source_date_epoch == NULL) {
-				fs_timestamp = time(NULL);
-			} else {
-				fs_timestamp = strtoll(source_date_epoch, NULL, 10);
-			}
-		}
 		fs = init_fs(nbblocks, nbinodes, nbresrvd, holes,
 			     fs_timestamp, creator_os, bigendian, fsout, resize_blocks);
 		if(journal_blocks)
