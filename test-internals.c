@@ -79,5 +79,15 @@ main(int argc, char **argv)
 	if(argc > 1) bad_xattr(!strcmp(argv[1], "truncated-xattr"));
 	test_xattr_swap();
 	test_finish_swap();
+	{
+		unsigned long long pointers = ADDR_PER_BLOCK;
+		unsigned long long max_data = 12 + pointers + pointers * pointers + pointers * pointers * pointers;
+		long metadata = 3 + 2 * pointers + pointers * pointers;
+		assert(calc_file_alloc_blocks(max_data * BLOCKSIZE) == max_data + metadata);
+		assert(calc_file_alloc_blocks(max_data * BLOCKSIZE + 1) == -1);
+		assert(calc_file_alloc_blocks(ULLONG_MAX) == -1);
+		assert(calc_file_alloc_blocks(0xffffffffULL) == calc_file_alloc_blocks(0x100000000ULL));
+		assert(calc_file_alloc_blocks(12 * BLOCKSIZE + 1) == 14);
+	}
 	return 0;
 }

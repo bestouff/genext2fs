@@ -2666,11 +2666,13 @@ int is_zero(char *block, size_t size)
 // Calculate total blocks needed on disk for a file of given size,
 // including indirect, double-indirect and triple-indirect blocks.
 static long
-calc_file_alloc_blocks(unsigned long size)
+calc_file_alloc_blocks(unsigned long long size)
 {
-	const long double_blocks = ADDR_PER_BLOCK * ADDR_PER_BLOCK;
-	long file_blocks = (size + BLOCKSIZE - 1) / BLOCKSIZE;
-	long final_file_blocks;
+	const unsigned long long double_blocks = (unsigned long long)ADDR_PER_BLOCK * ADDR_PER_BLOCK;
+	unsigned long long file_blocks = size / BLOCKSIZE + (size % BLOCKSIZE != 0);
+	unsigned long long final_file_blocks;
+	if(file_blocks > EXT2_IND_BLOCK + ADDR_PER_BLOCK + double_blocks + double_blocks * ADDR_PER_BLOCK)
+		return -1;
 
 	/* Total file data blocks:
 	 *  - direct blocks:         EXT2_NDIR_BLOCKS
@@ -2717,7 +2719,7 @@ calc_file_alloc_blocks(unsigned long size)
 	final_file_blocks += 1 + ADDR_PER_BLOCK + double_blocks;
 
 	// Need 3rd indirection
-	if(file_blocks / double_blocks <= (long)ADDR_PER_BLOCK)
+	if((file_blocks + double_blocks - 1) / double_blocks <= ADDR_PER_BLOCK)
 	{
 		long indirect_blocks = 1 + (file_blocks + double_blocks - 1) / double_blocks
 		                         + (file_blocks + ADDR_PER_BLOCK - 1) / ADDR_PER_BLOCK;
@@ -2811,7 +2813,7 @@ stats_finish(struct stats *stats)
 		struct stats_dir *dir = stats->dirs[i];
 		while(dir) {
 			struct stats_dir *next = dir->next;
-			long blocks = calc_file_alloc_blocks(dir->blocks * BLOCKSIZE);
+			long blocks = calc_file_alloc_blocks((unsigned long long)dir->blocks * BLOCKSIZE);
 			if(blocks < 0) error_msg_and_die("directory too large: %s", dir->path);
 			stats->nblocks += blocks;
 			free(dir->path);
@@ -5202,7 +5204,7 @@ main(int argc, char **argv)
 				journal_blocks = default_journal_blocks(nbblocks > 0 ? (unsigned long)nbblocks : stats.nblocks);
 			if(nbblocks > 0 && journal_blocks > nbblocks / 2)
 				error_msg_and_die("journal cannot exceed half the filesystem");
-			stats.nblocks += calc_file_alloc_blocks((unsigned long)journal_blocks * BLOCKSIZE);
+			stats.nblocks += calc_file_alloc_blocks((unsigned long long)journal_blocks * BLOCKSIZE);
 		}
 
 		/* Root inode (always present) */
