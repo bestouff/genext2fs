@@ -203,6 +203,53 @@ if ./genext2fs -m 0 -f -a "$test_dir/links.tar" "$test_img" 2>/dev/null; then
 fi
 gen_cleanup
 
+# A second archive layer must update the existing child entry, not its
+# parent directory. The built-in reader already does this for directories.
+echo "Testing duplicate archive directory metadata"
+gen_setup
+mkdir -p "$test_dir/a/sub" "$test_dir/b/sub"
+echo one > "$test_dir/a/sub/file"
+chmod 0755 "$test_dir/a/sub"
+chmod 0700 "$test_dir/b/sub"
+tar --format=gnu -cf "$test_dir/a.tar" -C "$test_dir/a" sub
+tar --format=gnu -cf "$test_dir/b.tar" -C "$test_dir/b" sub
+./genext2fs -B 1024 -m 0 -N 32 -b 100 -f -a "$test_dir/a.tar" -a "$test_dir/b.tar" "$test_img"
+e2fsck -fn "$test_img"
+sub_mode=$(debugfs -R 'stat sub' "$test_img" 2>/dev/null | sed -n 's/.*Mode: *\([0-7]*\).*/\1/p')
+root_mode=$(debugfs -R 'stat /' "$test_img" 2>/dev/null | sed -n 's/.*Mode: *\([0-7]*\).*/\1/p')
+if [ "$sub_mode" = 0700 ] && [ "$root_mode" = 0755 ]; then
+	echo "  duplicate directory metadata: PASS"
+else
+	echo "  duplicate directory metadata: FAIL (sub=$sub_mode root=$root_mode)"
+	exit 1
+fi
+gen_cleanup
+
+# A truncated archive must fail cleanly instead of looping on the
+# negative archive_read_data() return stored in an unsigned size.
+echo "Testing truncated archive into a starting image"
+gen_setup
+./genext2fs -B 1024 -m 0 -N 32 -b 60 -f "$test_dir/start.img"
+dd if=/dev/zero of="$test_dir/bigfile" bs=1024 count=64 2>/dev/null
+tar --format=gnu -cf "$test_dir/full.tar" -C "$test_dir" bigfile
+head -c 612 "$test_dir/full.tar" > "$test_dir/truncated.tar"
+if command -v timeout >/dev/null 2>&1; then
+	if timeout 10 ./genext2fs -x "$test_dir/start.img" -a "$test_dir/truncated.tar" "$test_dir/out.img" > "$test_dir/log" 2>&1; then
+		rc=0
+	else
+		rc=$?
+	fi
+	if [ "$rc" -eq 1 ]; then
+		echo "  truncated archive: PASS"
+	else
+		echo "  truncated archive: FAIL (exit $rc)"
+		exit 1
+	fi
+else
+	echo "  truncated archive: SKIP (timeout not found)"
+fi
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null
@@ -476,6 +523,23 @@ if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; t
 			exit 1
 		else
 			echo "  tar xattr without -X: PASS"
+		fi
+		# Compressed tar input only works with the libarchive backend; use
+		# it to detect that backend and also check the positive -X case.
+		if command -v gzip >/dev/null 2>&1; then
+			gzip -c "$test_dir/in.tar" > "$test_dir/in.tar.gz"
+			if ./genext2fs -B 1024 -N 32 -b 100 -f -a "$test_dir/in.tar.gz" "$test_img" 2>/dev/null; then
+				./genext2fs -B 1024 -N 32 -b 100 -X -f -a "$test_dir/in.tar" "$test_img" 2>/dev/null
+				if [ "$(debugfs -R 'ea_get -V f user.tarattr' "$test_img" 2>/dev/null)" = "tarval" ] && \
+				   e2fsck -fn "$test_img" >/dev/null 2>&1; then
+					echo "  tar xattr with -X: PASS"
+				else
+					echo "  tar xattr with -X: FAIL"
+					exit 1
+				fi
+			else
+				echo "  tar xattr with -X: SKIP (built-in tar reader)"
+			fi
 		fi
 		gen_cleanup
 	fi
