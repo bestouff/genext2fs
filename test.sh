@@ -135,6 +135,21 @@ else
 	echo "SKIP audit fixtures (python3 not found)"
 fi
 
+if [ -x ./test-internals ]; then
+	echo "Testing forced byte-swap paths"
+	./test-internals
+	for fixture in truncated-xattr long-xattr; do
+		if ./test-internals "$fixture"; then
+			echo "malformed xattr was accepted"
+			exit 1
+		else
+			[ "$?" -eq 1 ]
+		fi
+	done
+else
+	echo "SKIP internal fixtures (run make check to build them)"
+fi
+
 echo "Testing hashes and leading whitespace in device tables"
 gen_setup
 cat > "$test_dir/devices" <<'EOF'

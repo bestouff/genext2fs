@@ -1,0 +1,63 @@
+/* Focused tests for code paths that cannot be selected through the host CLI. */
+#define main genext2fs_main
+#include "genext2fs.c"
+#undef main
+#include <assert.h>
+
+static void
+test_xattr_swap(void)
+{
+	block data = get_workblk(), original = get_workblk();
+	struct ext2_xattr_header *header = (void *)data;
+	struct ext2_xattr_entry *acl = (void *)(header + 1);
+	struct ext2_xattr_entry *user = acl + 1;
+	header->h_magic = EXT2_XATTR_MAGIC;
+	header->h_refcount = header->h_blocks = 1;
+	acl->e_name_index = EXT2_XATTR_INDEX_POSIX_ACL_ACCESS;
+	acl->e_value_offs = 0x300;
+	acl->e_value_size = 0x12345678;
+	user->e_name_index = EXT2_XATTR_INDEX_USER;
+	user->e_name_len = 3;
+	user->e_hash = 0xabcdef01;
+	memcpy(user + 1, "key", 3);
+	memcpy(original, data, BLOCKSIZE);
+	swap_xattr(data);
+	assert(acl->e_value_offs == swab16(0x300));
+	assert(acl->e_value_size == swab32(0x12345678));
+	assert(user->e_hash == swab32(0xabcdef01));
+	swap_xattr(data);
+	assert(!memcmp(data, original, BLOCKSIZE));
+	free_workblk(original);
+	free_workblk(data);
+}
+
+static void
+bad_xattr(int truncated)
+{
+	block data = get_workblk();
+	size_t offset;
+	for(offset = sizeof(struct ext2_xattr_header); offset < BLOCKSIZE; offset += 16) {
+		struct ext2_xattr_entry *entry = (void *)(data + offset);
+		entry->e_name_index = 1;
+	}
+	if(truncated) {
+		struct ext2_xattr_entry *entry = (void *)(data + 992);
+		entry->e_name_len = 12; /* Next entry starts with only four bytes left. */
+		data[1020] = 1;
+	} else {
+		struct ext2_xattr_entry *entry = (void *)(data + 1008);
+		entry->e_name_len = 8; /* Fixed header fits, name does not. */
+	}
+	swap_xattr(data);
+	abort();
+}
+
+int
+main(int argc, char **argv)
+{
+	app_name = argv[0];
+	blocksize = 1024;
+	if(argc > 1) bad_xattr(!strcmp(argv[1], "truncated-xattr"));
+	test_xattr_swap();
+	return 0;
+}

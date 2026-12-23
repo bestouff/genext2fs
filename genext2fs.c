@@ -857,25 +857,38 @@ swap_block(block b)
 		blk[i] = swab32(blk[i]);
 }
 
+static void error_msg_and_die(const char *s, ...);
+
 static void
 swap_xattr(block b)
 {
 	struct ext2_xattr_header *hdr = (struct ext2_xattr_header *)b;
-	struct ext2_xattr_entry *entry;
+	size_t offset = sizeof(*hdr);
 
 	hdr->h_magic = swab32(hdr->h_magic);
 	hdr->h_refcount = swab32(hdr->h_refcount);
 	hdr->h_blocks = swab32(hdr->h_blocks);
 	hdr->h_hash = swab32(hdr->h_hash);
 
-	entry = (struct ext2_xattr_entry *)(hdr + 1);
-	while ((uint8 *)entry < b + BLOCKSIZE && entry->e_name_len) {
+	while(offset <= BLOCKSIZE - sizeof(uint32)) {
+		struct ext2_xattr_entry *entry;
+		uint32 sentinel;
+		size_t length;
+		memcpy(&sentinel, b + offset, sizeof(sentinel));
+		if(!sentinel) return;
+		if(BLOCKSIZE - offset < sizeof(*entry))
+			error_msg_and_die("truncated extended attribute entry");
+		entry = (struct ext2_xattr_entry *)(b + offset);
+		length = EXT2_XATTR_LEN(entry->e_name_len);
+		if(length > BLOCKSIZE - offset)
+			error_msg_and_die("extended attribute name exceeds block");
 		entry->e_value_offs = swab16(entry->e_value_offs);
 		entry->e_value_block = swab32(entry->e_value_block);
 		entry->e_value_size = swab32(entry->e_value_size);
 		entry->e_hash = swab32(entry->e_hash);
-		entry = EXT2_XATTR_NEXT(entry);
+		offset += length;
 	}
+	error_msg_and_die("missing extended attribute terminator");
 }
 
 #undef decl8
