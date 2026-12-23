@@ -3883,9 +3883,13 @@ alloc_fs(int swapit, char *fname, uint32 nbblocks, FILE *srcfile)
 		error_msg_and_die("Not enough memory");
 	fs->hdlinks.count = 0 ;
 
-	if (strcmp(fname, "-") == 0)
+	if (strcmp(fname, "-") == 0) {
 		fs->f = tmpfile();
-	else if (srcfile) {
+		/* Updating a starting image to stdout still needs the input
+		 * image copied into the temporary file. */
+		if (fs->f && srcfile)
+			copy_file(fs, fs->f, srcfile, nbblocks);
+	} else if (srcfile) {
 		if (fstat(fileno(srcfile), &srcstat))
 			perror_msg_and_die("fstat srcfile");
 		if (stat(fname, &dststat) == 0

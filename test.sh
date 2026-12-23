@@ -395,6 +395,19 @@ fi
 echo "  format string path: PASS"
 gen_cleanup
 
+# Updating a starting image to stdout used to emit a blank image because
+# the temporary file never received the input image contents.
+echo "Testing -x with stdout output"
+gen_setup
+./genext2fs -B 1024 -b 100 -N 32 -m 0 -f "$test_dir/start.img"
+mkdir "$test_dir/add"
+echo hello > "$test_dir/add/f"
+./genext2fs -x "$test_dir/start.img" -d "$test_dir/add" - > "$test_dir/out.img" 2>/dev/null
+e2fsck -fn "$test_dir/out.img"
+debugfs -R 'stat /f' "$test_dir/out.img" 2>/dev/null | grep -q 'Size: 6'
+echo "  -x to stdout: PASS"
+gen_cleanup
+
 # Without -f/-t, entries added to a starting image used ctime 0xffffffff.
 echo "Testing default timestamp when updating a starting image"
 gen_setup
