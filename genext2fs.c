@@ -2279,7 +2279,7 @@ chmod_fs(filesystem *fs, uint32 nod, uint16 mode, uint32 uid, uint32 gid)
 
 // create a simple inode
 static uint32
-mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint32 uid, uint32 gid, uint8 major, uint8 minor, uint32 ctime, uint32 mtime)
+mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint32 uid, uint32 gid, uint32 major, uint32 minor, uint32 ctime, uint32 mtime)
 {
 	uint32 nod;
 	inode *node;
@@ -2301,6 +2301,11 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 		break;
 	case FM_IFBLK:
 	case FM_IFCHR:
+		/* i_block[0] uses the old 8-bit major/minor encoding; reject
+		 * larger values instead of silently truncating them. */
+		if (major > 255 || minor > 255)
+			error_msg_and_die("device %s has major/minor %u:%u, maximum is 255:255",
+					  name, major, minor);
 		if (fs->swapit) {
 			((uint8*)node->i_block)[3] = minor;
 			((uint8*)node->i_block)[2] = major;
