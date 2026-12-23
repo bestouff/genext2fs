@@ -455,6 +455,28 @@ grep -q 'cannot read a directory from stdin' "$test_dir/log"
 echo "  -d - rejection: PASS"
 gen_cleanup
 
+# -e must reject values outside 0..255 instead of wrapping mod 256.
+echo "Testing -e value validation"
+gen_setup
+if ./genext2fs -B 1024 -b 100 -N 32 -m 0 -f -e 256 "$test_img" > "$test_dir/log" 2>&1; then
+	echo "  -e 256: FAIL (unexpected success)"; exit 1
+fi
+grep -q 'fill-value' "$test_dir/log"
+./genext2fs -B 1024 -b 100 -N 32 -m 0 -f -e 200 "$test_img" > /dev/null 2>&1
+echo "  -e value validation: PASS"
+gen_cleanup
+
+# Repeated slashes in a destination path must behave like single slashes.
+echo "Testing repeated slashes in destination path"
+gen_setup
+mkdir "$test_dir/src"
+echo hi > "$test_dir/src/f"
+./genext2fs -B 1024 -b 100 -N 32 -m 0 -f -d "$test_dir/src:/a//b" "$test_img" > /dev/null 2>&1
+e2fsck -fn "$test_img"
+debugfs -R 'stat /a/b/f' "$test_img" 2>/dev/null | grep -q 'Inode:'
+echo "  repeated slashes: PASS"
+gen_cleanup
+
 # Extending a directory that has an xattr block used to drop the xattr
 # block from i_blocks, so later walks stopped a block early and fsck
 # reported errors. Requires host xattr support.
