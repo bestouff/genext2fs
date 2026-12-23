@@ -5106,7 +5106,7 @@ main(int argc, char **argv)
 				volumelabel = optarg;
 				break;
 			case 'm':
-				reserved_frac = parse_scaled_number(optarg, 100) / 100;
+				reserved_frac = parse_scaled_number(optarg, 100.0 * MAX_RESERVED_BLOCKS) / 100;
 				break;
 			case 'o':
 				creator_os = lookup_creator_os(optarg);

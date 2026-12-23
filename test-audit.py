@@ -192,6 +192,10 @@ def numeric_options():
         for value in ("2147483648", "2Gi", "1.5"):
             generate(option, value, "out.img", ok=False)
     generate("-o", "typo", "out.img", ok=False)
+    for value in ("25.01", "30", "100"):
+        generate("-b", 2000, "-N", 64, "-m", value, "-f", "out.img", ok=False)
+    generate("-b", 2000, "-N", 64, "-m", "25", "-f", "out.img")
+    check("out.img")
     generate("-b", "1.5Ki", "-N", "32", "-m", "0.5", "-f", "out.img")
     assert Path("out.img").stat().st_size == 1536 * 1024
     check("out.img")
