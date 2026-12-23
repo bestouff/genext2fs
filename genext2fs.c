@@ -3639,15 +3639,20 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 					nod = mknod_fs(fs, this_nod, name, mode|FM_IFSOCK, uid, gid, 0, 0, ctime, mtime);
 					break;
 				case S_IFLNK:
-					lnk = calloc(1, rndup(st.st_size, BLOCKSIZE));
+				{
+					ssize_t length;
+					/* Read the maximum representable target, plus one byte
+					 * to detect truncation if the link grew after lstat. */
+					lnk = malloc(BLOCKSIZE);
 					if (lnk == NULL)
 						error_msg_and_die(memory_exhausted);
-					if (readlink(dent->d_name, lnk, st.st_size) > 0)
-						nod = mklink_fs(fs, this_nod, name, st.st_size, (uint8*)lnk, uid, gid, ctime, mtime);
-					else
-						error_msg("readlink: %s", dent->d_name);
+					length = readlink(dent->d_name, lnk, BLOCKSIZE);
+					if(length < 0)
+						perror_msg_and_die("readlink: %s", dent->d_name);
+					nod = mklink_fs(fs, this_nod, name, length, (uint8*)lnk, uid, gid, ctime, mtime);
 					free(lnk);
 					break;
+				}
 				case S_IFREG:
 					fh = fopen(dent->d_name, "rb");
 					if (!fh) {

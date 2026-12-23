@@ -1,8 +1,56 @@
 /* Focused tests for code paths that cannot be selected through the host CLI. */
+#define _FILE_OFFSET_BITS 64
+#include <config.h>
+#include <unistd.h>
+static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity);
+#define readlink fixture_readlink
 #define main genext2fs_main
 #include "genext2fs.c"
 #undef main
+#undef readlink
 #include <assert.h>
+
+static const char *replacement_link;
+
+static ssize_t
+fixture_readlink(const char *path, char *buffer, size_t capacity)
+{
+	if(replacement_link) {
+		size_t length = MIN(strlen(replacement_link), capacity);
+		memcpy(buffer, replacement_link, length);
+		return length;
+	}
+	return readlink(path, buffer, capacity);
+}
+
+static void
+test_changed_link(void)
+{
+	const char *targets[] = {"x", "a target longer than the original"};
+	char directory[] = "test-links-XXXXXX";
+	int cwd = open(".", O_RDONLY), i;
+	assert(cwd >= 0 && mkdtemp(directory));
+	assert(!chdir(directory));
+	for(i = 0; i < 2; i++) {
+		filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
+		nod_info *ni;
+		inode *node;
+		assert(!symlink("original target", "link"));
+		replacement_link = targets[i];
+		add2fs_from_dir(fs, EXT2_ROOT_INO, 0, 0, 0, 0, NULL);
+		node = get_nod(fs, find_dir(fs, EXT2_ROOT_INO, "link"), &ni);
+		assert(node->i_size == strlen(targets[i]));
+		assert(!memcmp(node->i_block, targets[i], node->i_size));
+		put_nod(ni);
+		finish_fs(fs);
+		free_fs(fs);
+		assert(!unlink("link"));
+	}
+	replacement_link = NULL;
+	assert(!fchdir(cwd));
+	close(cwd);
+	assert(!rmdir(directory));
+}
 
 static void
 test_xattr_swap(void)
@@ -88,6 +136,7 @@ main(int argc, char **argv)
 	}
 	test_xattr_swap();
 	test_finish_swap();
+	test_changed_link();
 	{
 		filesystem fs = {0};
 		struct hdlink_s links[] = {{10, 7, 11}, {20, (ino_t)0x100000007ULL, 12}};
