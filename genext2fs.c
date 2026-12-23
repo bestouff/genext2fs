@@ -2639,7 +2639,7 @@ off_t fh_read(filesystem *fs, inode_pos *ipos, off_t size, void *data)
 #ifdef HAVE_LIBARCHIVE
 off_t la_read(filesystem *fs, inode_pos *ipos, off_t s /* ignored */, void *data)
 {
-	size_t readbytes;
+	la_ssize_t readbytes;
 	off_t actual_size = 0;
 	int fullsize;
 
@@ -2648,14 +2648,17 @@ off_t la_read(filesystem *fs, inode_pos *ipos, off_t s /* ignored */, void *data
 		error_msg_and_die("mkfile_fs: out of memory");
 
 	readbytes = archive_read_data((struct archive *)data, b, CB_SIZE);
-	while (readbytes) {
+	while (readbytes > 0) {
 		actual_size += readbytes;
-		fullsize = rndup(readbytes, BLOCKSIZE);
+		fullsize = rndup((uint32)readbytes, BLOCKSIZE);
 		// Fill to end of block with zeros.
 		memset(b + readbytes, 0, fullsize - readbytes);
 		extend_inode_blk(fs, ipos, b, fullsize / BLOCKSIZE);
 		readbytes = archive_read_data((struct archive *)data, b, CB_SIZE);
 	}
+	if (readbytes < 0)
+		error_msg_and_die("archive_read_data(): %s",
+			archive_error_string((struct archive *)data));
 
 	free(b);
 
