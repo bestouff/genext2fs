@@ -4973,7 +4973,8 @@ main(int argc, char **argv)
 	int nbresrvd = -1;
 	float bytes_per_inode = -1;
 	float reserved_frac = -1;
-	int fs_timestamp = -1;
+	uint32 fs_timestamp = 0;
+	int fs_timestamp_set = 0;
 	int creator_os = CREATOR_OS;
 	char * fsout = "-";
 	char * fsin = 0;
@@ -5112,6 +5113,7 @@ main(int argc, char **argv)
 				break;
 			case 'f':
 				fs_timestamp = 0;
+				fs_timestamp_set = 1;
 				break;
 			case 't':
 				normalized_time = parse_number(optarg, "--timestamp", 0xffffffffU);
@@ -5184,8 +5186,10 @@ main(int argc, char **argv)
 		error_msg_and_die("bytes per inode must be finite and greater than %lu", (unsigned long)sizeof(inode));
 	if(nbblocks > INT_MAX)
 		error_msg_and_die("requested image is too large");
-	if(normalize_time)
+	if(normalize_time) {
 		fs_timestamp = normalized_time;
+		fs_timestamp_set = 1;
+	}
 	if(extra_requested && (fsin || nbblocks > 0))
 		error_msg_and_die("--extra-blocks requires automatic sizing (no -x or positive -b)");
 	if(journal_requested && fsin)
@@ -5206,7 +5210,7 @@ main(int argc, char **argv)
 	if (numstdin > 1)
 		error_msg_and_die("only one input can come from stdin");
 
-	if(fs_timestamp == -1) {
+	if(!fs_timestamp_set) {
 		char *source_date_epoch = getenv("SOURCE_DATE_EPOCH");
 		if (source_date_epoch == NULL) {
 			fs_timestamp = time(NULL);

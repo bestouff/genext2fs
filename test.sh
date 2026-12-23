@@ -423,6 +423,19 @@ fi
 echo "  default -x timestamp: PASS"
 gen_cleanup
 
+# -t 4294967295 used to collide with the -1 "unset" sentinel and was
+# replaced by the current time / SOURCE_DATE_EPOCH.
+echo "Testing maximum -t timestamp"
+gen_setup
+SOURCE_DATE_EPOCH=0 ./genext2fs -t 4294967295 -B 1024 -b 100 -N 32 -m 0 "$test_img" > /dev/null 2>&1
+if ! dumpe2fs -h "$test_img" 2>/dev/null | grep -q 'Last write time:.*2106'; then
+	dumpe2fs -h "$test_img" 2>/dev/null | grep -i 'last write'
+	echo "  -t 4294967295: FAIL"
+	exit 1
+fi
+echo "  -t 4294967295: PASS"
+gen_cleanup
+
 # A crafted superblock must not cause a division by zero or reads past the
 # input file when loading a starting image.
 echo "Testing superblock geometry validation"
