@@ -121,6 +121,63 @@ bad_xattr(int truncated)
 	abort();
 }
 
+static void
+test_sparse_mutation(void)
+{
+	uint32 positions[] = {5, 15, 270, 65806};
+	size_t i;
+	for(i = 0; i < sizeof(positions) / sizeof(positions[0]); i++) {
+		filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
+		uint32 nod = mknod_fs(fs, EXT2_ROOT_INO, "sparse", FM_IFREG | 0644, 0, 0, 0, 0, 0, 0);
+		inode_pos ipos;
+		nod_info *ni;
+		inode *node = get_nod(fs, nod, &ni);
+		uint32 acl = alloc_blk(fs, nod), free_before;
+		block data = get_workblk();
+		node->i_file_acl = acl;
+		node->i_blocks = INOBLK;
+		node->i_size = positions[i] * BLOCKSIZE;
+		free_before = fs->sb->s_free_blocks_count;
+		memset(data, 'S', BLOCKSIZE);
+		/* Append inside an absent subtree, after an entirely sparse file. */
+		inode_pos_init(fs, &ipos, nod, INODE_POS_EXTEND, NULL);
+		assert(ipos.bw.logical == positions[i]);
+		extend_inode_blk(fs, &ipos, data, 1);
+		node->i_size += BLOCKSIZE;
+		inode_pos_finish(fs, &ipos);
+		assert(node->i_blocks == (i + 2) * INOBLK);
+		inode_pos_init(fs, &ipos, nod, INODE_POS_TRUNCATE, NULL);
+		assert(node->i_size == 0 && node->i_blocks == INOBLK);
+		assert(node->i_file_acl == acl);
+		assert(fs->sb->s_free_blocks_count == free_before);
+		/* A fresh append after truncation must not inherit stale pointers. */
+		extend_inode_blk(fs, &ipos, data, 1);
+		node->i_size = BLOCKSIZE;
+		assert(node->i_blocks == 2 * INOBLK);
+		inode_pos_finish(fs, &ipos);
+		put_nod(ni);
+		free_workblk(data);
+		finish_fs(fs);
+		free_fs(fs);
+	}
+}
+
+static void
+test_failed_bitmap_scan(void)
+{
+	filesystem *fs = init_fs(9000, 32, 0, 0, 0, 0, 0, "-", 0);
+	gd_info *gi;
+	blk_info *bi;
+	groupdescriptor *gd = get_gd(fs, 0, &gi);
+	memset(GRP_GET_GROUP_BBM(fs, gd, &bi), 0xff, BLOCKSIZE);
+	GRP_PUT_GROUP_BBM(bi);
+	gd->bg_free_blocks_count = 1; /* Force a failed scan before group 1 succeeds. */
+	put_gd(gi);
+	assert(GRP_GROUP_OF_BLOCK(fs, alloc_blk(fs, EXT2_ROOT_INO)) == 1);
+	finish_fs(fs); /* A pinned bitmap would make this flush fail. */
+	free_fs(fs);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -170,6 +227,8 @@ main(int argc, char **argv)
 	test_xattr_swap();
 	test_finish_swap();
 	test_changed_link();
+	test_sparse_mutation();
+	test_failed_bitmap_scan();
 	{
 		unsigned char positive[12] = {0x80, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 		unsigned char negative[12] = {0xff, 0xff, 0xff, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0};
