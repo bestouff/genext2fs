@@ -2661,6 +2661,10 @@ off_t fh_read(filesystem *fs, inode_pos *ipos, off_t size, void *data)
 		extend_inode_blk(fs, ipos, b, fullsize / BLOCKSIZE);
 		readbytes = fread(b, 1, MIN(remaining_size, CB_SIZE), (FILE *)data);
 	}
+	if (ferror((FILE *)data))
+		perror_msg_and_die("fh_read: read failed");
+	if (remaining_size)
+		error_msg_and_die("unexpected EOF while reading file");
 
 	free(b);
 
