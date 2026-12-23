@@ -5266,6 +5266,7 @@ main(int argc, char **argv)
 		}
 		else
 			fs = load_fs(stdin, bigendian, fsout);
+		fs->holes = holes;
 	}
 	else
 	{
