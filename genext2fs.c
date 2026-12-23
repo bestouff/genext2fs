@@ -2926,7 +2926,7 @@ stats_finish(struct stats *stats)
 }
 
 static void
-add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids, int squash_perms, uint32 fs_timestamp, struct stats *stats)
+add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
 {
 #ifndef HAVE_LIBARCHIVE
 	uint32 nod, hlnod, oldnod;
@@ -3298,17 +3298,26 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					}
 			}
 			// set extended attributes from the archive entry
-			if (entry_nod && archive_entry_xattr_count(entry) > 0) {
+			if (entry_nod && copy_xattrs && archive_entry_xattr_count(entry) > 0) {
 				int xcount = archive_entry_xattr_count(entry);
 				struct xattr_item *xitems = calloc(xcount, sizeof(struct xattr_item));
 				int xi = 0;
 				if (!xitems)
 					error_msg_and_die(memory_exhausted);
 				archive_entry_xattr_reset(entry);
-				while (archive_entry_xattr_next(entry,
-					(const char **)&xitems[xi].name,
-					(const void **)&xitems[xi].value,
-					(size_t *)&xitems[xi].value_len) == ARCHIVE_OK) {
+				while (xi < xcount) {
+					const char *xname;
+					const void *xvalue;
+					size_t xvalue_len;
+					if (archive_entry_xattr_next(entry, &xname, &xvalue, &xvalue_len) != ARCHIVE_OK)
+						break;
+					if (xvalue_len > UINT32_MAX) {
+						error_msg("xattr value too large, skipping %s", xname);
+						continue;
+					}
+					xitems[xi].name = xname;
+					xitems[xi].value = xvalue;
+					xitems[xi].value_len = (uint32)xvalue_len;
 					xi++;
 				}
 				if (xi > 0)
@@ -4734,7 +4743,7 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 					fh = xfopen(fslayers[i].path, "rb");
 				if(fs)
 					fprintf(stderr, "copying from tar archive %s\n", fslayers[i].path);
-				add2fs_from_tarball(fs, nod, fh, squash_uids, squash_perms, fs_timestamp, stats);
+				add2fs_from_tarball(fs, nod, fh, squash_uids, squash_perms, copy_xattrs, fs_timestamp, stats);
 				if(strcmp(fslayers[i].path, "-") != 0)
 					fclose(fh);
 				break;

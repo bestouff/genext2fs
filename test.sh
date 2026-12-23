@@ -461,6 +461,24 @@ if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; t
 		exit 1
 	fi
 	gen_cleanup
+
+	# A tar archive with xattrs must not copy them unless -X is given.
+	if tar --xattrs --format=pax -cf /dev/null -T /dev/null 2>/dev/null; then
+		echo "Testing tar xattrs honor -X"
+		gen_setup
+		mkdir "$test_dir/tree"
+		echo hi > "$test_dir/tree/f"
+		setfattr -n user.tarattr -v "tarval" "$test_dir/tree/f"
+		tar --xattrs --format=pax -cf "$test_dir/in.tar" -C "$test_dir/tree" .
+		./genext2fs -B 1024 -N 32 -b 100 -f -a "$test_dir/in.tar" "$test_img" 2>/dev/null
+		if debugfs -R 'stat f' "$test_img" 2>/dev/null | grep -q 'user.tarattr'; then
+			echo "  tar xattr without -X: FAIL"
+			exit 1
+		else
+			echo "  tar xattr without -X: PASS"
+		fi
+		gen_cleanup
+	fi
 else
 	echo "SKIP xattr tests (setfattr/getfattr not found)"
 fi
