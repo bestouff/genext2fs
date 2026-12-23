@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import tarfile
 import shutil
+import re
 
 
 EXE = str(Path("genext2fs").resolve())
@@ -192,9 +193,32 @@ def numeric_options():
     check("out.img")
 
 
+def verbose_output():
+    Path("tree").mkdir()
+    Path("tree/file").write_bytes(b"data")
+    os.symlink("Y" * 59, "tree/link")
+    generate("-b", 9000, "-N", 32, "-m", 0, "-f", "-d", "tree", "base.img")
+    data = bytearray(Path("base.img").read_bytes())
+    number = int(re.search(rb"Inode: (\d+)", debug("base.img", "stat /link"))[1])
+    ipg = struct.unpack_from("<I", data, 1024 + 40)[0]
+    group, local = divmod(number - 1, ipg)
+    assert group > 0  # Exercise the group-local/global inode distinction.
+    table = struct.unpack_from("<I", data, 2048 + group * 32 + 8)[0]
+    inode_offset = table * 1024 + local * 128
+    struct.pack_into("<I", data, inode_offset + 4, 60)
+    data[inode_offset + 40:inode_offset + 100] = b"Y" * 60
+    Path("inline.img").write_bytes(data)
+    output = generate("-x", "inline.img", "-v", "out.img")
+    assert f"inode {number} (normal".encode() in output
+    assert b"links to '" + b"Y" * 60 + b"'\n" in output
+    struct.pack_into("<I", data, inode_offset + 4, 61)
+    Path("invalid.img").write_bytes(data)
+    generate("-x", "invalid.img", "-v", "out.img", ok=False)
+
+
 if __name__ == "__main__":
     for test in (sparse_walk, geometry, tar_pipe, corrupt_groups, device_read_error,
-                 revision_upgrade, numeric_options):
+                 revision_upgrade, numeric_options, verbose_output):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:

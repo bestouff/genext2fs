@@ -4371,7 +4371,7 @@ flist_blocks(filesystem *fs, uint32 nod, FILE *fh)
 	uint32 bk;
 	init_bw(&bw);
 	while((bk = walk_bw(fs, nod, &bw, 0, 0)) != WALK_END)
-		fprintf(fh, " %d", bk);
+		fprintf(fh, " %u", bk);
 	fprintf(fh, "\n");
 }
 
@@ -4379,14 +4379,14 @@ flist_blocks(filesystem *fs, uint32 nod, FILE *fh)
 static void
 list_blocks(filesystem *fs, uint32 nod)
 {
-	int bn = 0;
+	uint32 bn = 0;
 	blockwalker bw;
 	uint32 bk;
 	init_bw(&bw);
-	printf("blocks in inode %d:", nod);
+	printf("blocks in inode %u:", nod);
 	while((bk = walk_bw(fs, nod, &bw, 0, 0)) != WALK_END)
-		printf(" %d", bk), bn++;
-	printf("\n%d blocks (%d bytes)\n", bn, bn * BLOCKSIZE);
+		printf(" %u", bk), bn++;
+	printf("\n%u blocks (%llu bytes)\n", bn, (unsigned long long)bn * BLOCKSIZE);
 }
 
 // saves blocks to FILE*
@@ -4397,20 +4397,22 @@ write_blocks(filesystem *fs, uint32 nod, FILE* f)
 	uint32 bk;
 	nod_info *ni;
 	inode *node = get_nod(fs, nod, &ni);
-	int32 fsize = node->i_size;
+	uint32 fsize = node->i_size;
 	blk_info *bi;
+	block zero = get_workblk();
 
 	init_bw(&bw);
 	while((bk = walk_bw(fs, nod, &bw, 0, 0)) != WALK_END)
 	{
-		if(fsize <= 0)
-			error_msg_and_die("wrong size while saving inode %d", nod);
-		if(fwrite(get_blk(fs, bk, &bi),
-			  ((uint32)fsize > BLOCKSIZE) ? BLOCKSIZE : (uint32)fsize, 1, f) != 1)
-			error_msg_and_die("error while saving inode %d", nod);
-		put_blk(bi);
-		fsize -= BLOCKSIZE;
+		uint32 bytes = MIN(fsize, BLOCKSIZE);
+		if(!bytes)
+			error_msg_and_die("wrong size while saving inode %u", nod);
+		if(fwrite(bk ? get_blk(fs, bk, &bi) : zero, bytes, 1, f) != 1)
+			error_msg_and_die("error while saving inode %u", nod);
+		if(bk) put_blk(bi);
+		fsize -= bytes;
 	}
+	free_workblk(zero);
 	put_nod(ni);
 }
 
@@ -4440,7 +4442,7 @@ print_dir(filesystem *fs, uint32 nod)
 	blockwalker bw;
 	uint32 bk;
 	init_bw(&bw);
-	printf("directory for inode %d:\n", nod);
+	printf("directory for inode %u:\n", nod);
 	while((bk = walk_bw(fs, nod, &bw, 0, 0)) != WALK_END)
 	{
 		directory *d;
@@ -4450,7 +4452,7 @@ print_dir(filesystem *fs, uint32 nod)
 			{
 				printf("entry '");
 				fwrite(dir_name(&dw), 1, d->d_name_len, stdout);
-				printf("' (inode %d): rec_len: %d (name_len: %d)\n", d->d_inode, d->d_rec_len, d->d_name_len);
+				printf("' (inode %u): rec_len: %u (name_len: %u)\n", d->d_inode, d->d_rec_len, d->d_name_len);
 			}
 		put_dir(&dw);
 	}
@@ -4463,17 +4465,18 @@ print_link(filesystem *fs, uint32 nod)
 	nod_info *ni;
 	inode *node = get_nod(fs, nod, &ni);
 
-	if (!node->i_blocks) {
+	if (node->i_blocks == (node->i_file_acl ? INOBLK : 0)) {
+		uint32 target[EXT2_TIND_BLOCK + 1];
+		if(node->i_size > sizeof(target))
+			error_msg_and_die("inline symlink too large in inode %u", nod);
+		printf("links to '");
 		if (fs->swapit) {
-			uint32 *buf = malloc(4 * (EXT2_TIND_BLOCK + 1));
-			if (buf == NULL)
-				error_msg_and_die(memory_exhausted);
-			swab32_into(buf, (uint8*)node->i_block, EXT2_TIND_BLOCK + 1);
-			printf("links to '%s'\n", (char*) buf);
-			free(buf);
+			swab32_into(target, (uint8*)node->i_block, EXT2_TIND_BLOCK + 1);
+			fwrite(target, 1, node->i_size, stdout);
 		} else {
-			printf("links to '%s'\n", (char*) node->i_block);
+			fwrite(node->i_block, 1, node->i_size, stdout);
 		}
+		printf("'\n");
 	} else {
 		printf("links to '");
 		write_blocks(fs, nod, stdout);
@@ -4582,7 +4585,7 @@ print_inode(filesystem *fs, uint32 nod)
 		default:
 			s = (nod >= EXT2_FIRST_INO) ? "normal" : "unknown reserved"; 
 	}
-	printf("inode %d (%s, %d links): ", nod, s, node->i_links_count);
+	printf("inode %u (%s, %u links): ", nod, s, node->i_links_count);
 	if(!allocated(GRP_GET_INODE_BITMAP(fs,nod,&bi,&gi), GRP_IBM_OFFSET(fs,nod)))
 	{
 		GRP_PUT_INODE_BITMAP(bi,gi);
@@ -4591,7 +4594,7 @@ print_inode(filesystem *fs, uint32 nod)
 	}
 	GRP_PUT_INODE_BITMAP(bi,gi);
 	make_perms(node->i_mode, perms);
-	printf("%s,  size: %d byte%s (%d block%s)\n", perms,
+	printf("%s,  size: %u byte%s (%u block%s)\n", perms,
 	       plural(node->i_size), plural(node->i_blocks / INOBLK));
 	if(nod == EXT2_RESIZE_INO && (fs->sb->s_feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE)) {
 		printf("reserves %u GDT blocks per superblock group\n", fs->sb->s_reserved_gdt_blocks);
@@ -4624,7 +4627,7 @@ print_inode(filesystem *fs, uint32 nod)
 		default:
 			list_blocks(fs, nod);
 	}
-	printf("Done with inode %d\n",nod);
+	printf("Done with inode %u\n",nod);
 out:
 	put_nod(ni);
 }
@@ -4639,24 +4642,24 @@ print_fs(filesystem *fs)
 	gd_info *gi;
 	uint8 *ibm;
 
-	printf("%d blocks (%d free, %d reserved), first data block: %d\n",
+	printf("%u blocks (%u free, %u reserved), first data block: %u\n",
 	       fs->sb->s_blocks_count, fs->sb->s_free_blocks_count,
 	       fs->sb->s_r_blocks_count, fs->sb->s_first_data_block);
-	printf("%d inodes (%d free)\n", fs->sb->s_inodes_count,
+	printf("%u inodes (%u free)\n", fs->sb->s_inodes_count,
 	       fs->sb->s_free_inodes_count);
-	printf("block size = %d, frag size = %d\n",
+	printf("block size = %u, frag size = %u\n",
 	       fs->sb->s_log_block_size ? (fs->sb->s_log_block_size << 11) : 1024,
 	       fs->sb->s_log_frag_size ? (fs->sb->s_log_frag_size << 11) : 1024);
-	printf("number of groups: %d\n",GRP_NBGROUPS(fs));
-	printf("%d blocks per group,%d frags per group,%d inodes per group\n",
+	printf("number of groups: %u\n",GRP_NBGROUPS(fs));
+	printf("%u blocks per group,%u frags per group,%u inodes per group\n",
 	     fs->sb->s_blocks_per_group, fs->sb->s_frags_per_group,
 	     fs->sb->s_inodes_per_group);
 	printf("Size of inode table: %d blocks\n",
 		(int)(fs->sb->s_inodes_per_group * sizeof(inode) / BLOCKSIZE));
 	for (i = 0; i < GRP_NBGROUPS(fs); i++) {
-		printf("Group No: %d\n", i+1);
+		printf("Group No: %u\n", i+1);
 		gd = get_gd(fs, i, &gi);
-		printf("block bitmap: block %d,inode bitmap: block %d, inode table: block %d\n",
+		printf("block bitmap: block %u,inode bitmap: block %u, inode table: block %u\n",
 		     gd->bg_block_bitmap,
 		     gd->bg_inode_bitmap,
 		     gd->bg_inode_table);
@@ -4666,9 +4669,9 @@ print_fs(filesystem *fs)
 		printf("inode bitmap allocation:\n");
 		ibm = GRP_GET_GROUP_IBM(fs, gd, &bi);
 		print_bm(ibm, fs->sb->s_inodes_per_group);
-		for (j = 1; j <= fs->sb->s_inodes_per_group; j++)
+		for (j = 1; j <= group_inode_count(fs, i); j++)
 			if (allocated(ibm, j))
-				print_inode(fs, j);
+				print_inode(fs, i * fs->sb->s_inodes_per_group + j);
 		GRP_PUT_GROUP_IBM(bi);
 		put_gd(gi);
 	}
@@ -5409,7 +5412,7 @@ main(int argc, char **argv)
 			error_msg_and_die(memory_exhausted);
 		SNPRINTF(fname, flen, "%s.blk", gopt[i]);
 		fh = xfopen(fname, "wb");
-		fprintf(fh, "%d:", get_nod(fs, nod, &ni)->i_size);
+		fprintf(fh, "%u:", get_nod(fs, nod, &ni)->i_size);
 		put_nod(ni);
 		flist_blocks(fs, nod, fh);
 		fclose(fh);
