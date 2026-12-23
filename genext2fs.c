@@ -1172,6 +1172,8 @@ get_gd(filesystem *fs, uint32 no, gd_info **rgi)
 	gd_info *gi;
 	cache_link *curr;
 
+	if (no >= GRP_NBGROUPS(fs))
+		error_msg_and_die("Internal error, group out of range");
 	curr = cache_find(&fs->gds, no);
 	if (curr) {
 		gi = container_of(curr, gd_info, link);
@@ -1332,6 +1334,8 @@ get_nod(filesystem *fs, uint32 nod, nod_info **rni)
 	gd_info *gi;
 	nod_info *ni;
 
+	if (!nod || nod > fs->sb->s_inodes_count)
+		error_msg_and_die("Internal error, inode out of range");
 	curr = cache_find(&fs->inodes, nod);
 	if (curr) {
 		ni = container_of(curr, nod_info, link);
@@ -1646,6 +1650,10 @@ free_blk(filesystem *fs, uint32 bk)
 	gd_info *gi;
 	groupdescriptor *gd;
 
+	if (!bk)
+		return; // holes have no block to free
+	if (bk < fs->sb->s_first_data_block || bk >= fs->sb->s_blocks_count)
+		error_msg_and_die("Internal error, block out of range");
 	bk -= fs->sb->s_first_data_block;
 	grp = bk / fs->sb->s_blocks_per_group;
 	bk %= fs->sb->s_blocks_per_group;
