@@ -426,6 +426,35 @@ debugfs -R 'stat /newfile' "$test_img" 2>/dev/null | grep -q 'Links: 1'
 echo "  reused inode initialisation: PASS"
 gen_cleanup
 
+# -e 0 must fill free blocks with zero (it used to be a no-op), and -z
+# must create holes when updating a starting image.
+echo "Testing -e 0 and -z with a starting image"
+gen_setup
+./genext2fs -B 1024 -b 100 -N 32 -m 0 -f -e 170 "$test_dir/fill.img"
+./genext2fs -e 0 -x "$test_dir/fill.img" "$test_dir/zeroed.img" > /dev/null 2>&1
+# block 50 is free; it must now be all zero (no nonzero hex nibble)
+if od -An -tx1 -j $((50 * 1024)) -N 1024 "$test_dir/zeroed.img" 2>/dev/null | grep -qE '[1-9a-f]'; then
+	echo "  -e 0 fill: FAIL"; exit 1
+fi
+./genext2fs -B 1024 -b 200 -N 32 -m 0 -f "$test_dir/start.img"
+mkdir "$test_dir/sparse"
+dd if=/dev/zero of="$test_dir/sparse/big" bs=1024 count=40 2>/dev/null
+./genext2fs -z -x "$test_dir/start.img" -d "$test_dir/sparse" "$test_img" > /dev/null 2>&1
+blocks=$(debugfs -R 'stat /big' "$test_img" 2>/dev/null | sed -n 's/.*Blockcount: *\([0-9]*\).*/\1/p')
+if [ "$blocks" -gt 10 ]; then echo "  -z with -x: FAIL (blocks=$blocks)"; exit 1; fi
+echo "  -e 0 and -z with -x: PASS"
+gen_cleanup
+
+# A directory cannot be read from stdin.
+echo "Testing -d - rejection"
+gen_setup
+if ./genext2fs -B 1024 -b 100 -N 32 -m 0 -f -d - "$test_img" < /dev/null > "$test_dir/log" 2>&1; then
+	echo "  -d -: FAIL (unexpected success)"; exit 1
+fi
+grep -q 'cannot read a directory from stdin' "$test_dir/log"
+echo "  -d - rejection: PASS"
+gen_cleanup
+
 # Without -f/-t, entries added to a starting image used ctime 0xffffffff.
 echo "Testing default timestamp when updating a starting image"
 gen_setup
