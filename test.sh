@@ -261,7 +261,7 @@ for blocksz in 1024 2048 4096; do
 		if [ "$mode" = new ]; then
 			./genext2fs -B "$blocksz" -b 100 -N 40 -F -f -d "$test_dir/tree" -D "$test_dir/devices" "$test_img"
 		else
-			./genext2fs -B "$blocksz" -F -x "$test_dir/base.img" "$test_img"
+			./genext2fs -F -x "$test_dir/base.img" "$test_img"
 		fi
 		e2fsck -fn "$test_img"
 		debugfs -R 'ls -l /' "$test_img" > "$test_dir/list" 2>/dev/null
@@ -271,7 +271,7 @@ for blocksz in 1024 2048 4096; do
 	done
 	# A typed starting image must keep its feature and type new entries.
 	echo '/added f 600 0 0' > "$test_dir/added"
-	./genext2fs -B "$blocksz" -x "$test_img" -D "$test_dir/added" "$test_dir/updated.img"
+	./genext2fs -x "$test_img" -D "$test_dir/added" "$test_dir/updated.img"
 	e2fsck -fn "$test_dir/updated.img"
 	debugfs -R 'ls -l /' "$test_dir/updated.img" 2>/dev/null | grep -q '(1).* added$'
 done

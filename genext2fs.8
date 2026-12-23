@@ -43,6 +43,7 @@ The filesystem image size in blocks can be minimised by trial and error.
 .TP
 .BI "\-x, \-\-starting\-image image"
 Use this image as a starting point.
+Its block size is read from the superblock and overrides \fB-B\fP.
 .TP
 .BI "\-d, \-\-root directory[:path]"
 Add the given directory and contents at a particular path (by default

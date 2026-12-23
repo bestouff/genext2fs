@@ -4015,9 +4015,18 @@ load_fs(FILE *fh, int swapit, char *fname)
 {
 	off_t fssize;
 	filesystem *fs;
+	superblock sb;
 
 	if((fseek(fh, 0, SEEK_END) < 0) || ((fssize = ftello(fh)) == -1))
 		perror_msg_and_die("input filesystem image");
+	if(fseek(fh, SUPERBLOCK_OFFSET, SEEK_SET) ||
+	   fread(&sb, SUPERBLOCK_SIZE, 1, fh) != 1)
+		error_msg_and_die("cannot read starting image superblock");
+	if(swapit) swap_sb(&sb);
+	if(sb.s_magic != EXT2_MAGIC_NUMBER || sb.s_log_block_size > 2)
+		error_msg_and_die("not a supported ext2 filesystem");
+	/* The starting image, not the command-line default, defines its layout. */
+	blocksize = 1024U << sb.s_log_block_size;
 	rewind(fh);
 	if ((fssize % BLOCKSIZE) != 0)
 		error_msg_and_die("Input file not a multiple of block size");
@@ -4026,17 +4035,11 @@ load_fs(FILE *fh, int swapit, char *fname)
 		error_msg_and_die("too small filesystem");
 	fs = alloc_fs(swapit, fname, fssize, fh);
 
-	/* Read and check the superblock, then read the superblock
-	 * and all the group descriptors */
+	/* Keep a host-endian copy of the validated superblock. */
 	fs->sb = malloc(SUPERBLOCK_SIZE);
 	if (!fs->sb)
 		error_msg_and_die("error allocating header memory");
-	if (fseek(fs->f, SUPERBLOCK_OFFSET, SEEK_SET))
-		perror_msg_and_die("fseek");
-	if (fread(fs->sb, SUPERBLOCK_SIZE, 1, fs->f) != 1)
-		perror_msg_and_die("fread filesystem image superblock");
-	if(swapit)
-		swap_sb(fs->sb);
+	memcpy(fs->sb, &sb, SUPERBLOCK_SIZE);
 
 	if((fs->sb->s_rev_level > 1) || (fs->sb->s_magic != EXT2_MAGIC_NUMBER))
 		error_msg_and_die("not a suitable ext2 filesystem");
