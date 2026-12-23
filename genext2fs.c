@@ -1638,7 +1638,18 @@ alloc_blk(filesystem *fs, uint32 nod)
 	put_gd(gi);
 	if(!(fs->sb->s_free_blocks_count--))
 		error_msg_and_die("superblock free blocks count == 0 (corrupted fs?)");
-	return fs->sb->s_first_data_block + fs->sb->s_blocks_per_group*grp + (bk-1);
+	bk = fs->sb->s_first_data_block + fs->sb->s_blocks_per_group*grp + (bk-1);
+	/* A block reused from a starting image can still hold old data.
+	 * Indirect blocks are only partially initialised by the block walker,
+	 * so clear every freshly allocated block to avoid following stale
+	 * pointers (data blocks are fully overwritten by extend_inode_blk). */
+	{
+		blk_info *bi;
+		uint8 *block = get_blk(fs, bk, &bi);
+		memset(block, 0, BLOCKSIZE);
+		put_blk(bi);
+	}
+	return bk;
 }
 
 // free a block
