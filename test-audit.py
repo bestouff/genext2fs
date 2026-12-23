@@ -150,8 +150,16 @@ def corrupt_groups():
         generate("-x", "bad.img", "-d", "tree", "out.img", ok=False)
 
 
+def device_read_error():
+    # fopen/fstat on a directory succeed on Linux, but getline fails with
+    # EISDIR. It must not be reported as a successful empty device table.
+    Path("table-directory").mkdir()
+    generate("-b", 64, "-N", 32, "-m", 0, "-f", "-D", "table-directory",
+             "out.img", ok=False)
+
+
 if __name__ == "__main__":
-    for test in (sparse_walk, geometry, tar_pipe, corrupt_groups):
+    for test in (sparse_walk, geometry, tar_pipe, corrupt_groups, device_read_error):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:

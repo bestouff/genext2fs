@@ -398,25 +398,6 @@ group_has_super(uint32 group)
 }
 
 
-// the GNU C library has a wonderful scanf("%as", string) which will
-// allocate the string with the right size, good to avoid buffer
-// overruns. the following macros use it if available or use a
-// hacky workaround
-// moreover it will define a snprintf() like a sprintf(), i.e.
-// without the buffer overrun checking, to work around bugs in
-// older solaris. Note that this is still not very portable, in that
-// the return value cannot be trusted.
-
-#if 0 // SCANF_CAN_MALLOC
-// C99 define "a" for floating point, so you can have runtime surprise
-// according the library versions
-# define SCANF_PREFIX "a"
-# define SCANF_STRING(s) (&s)
-#else
-# define SCANF_PREFIX "511"
-# define SCANF_STRING(s) (s = malloc(512))
-#endif /* SCANF_CAN_MALLOC */
-
 #if PREFER_PORTABLE_SNPRINTF
 static inline int
 portable_snprintf(char *str, size_t n, const char *fmt, ...)
@@ -3342,13 +3323,14 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 	unsigned long start, increment, count;
 	uint32 nod, ctime, mtime;
 	char *c, type, *path = NULL, *path2 = NULL, *dir, *name, *line = NULL;
-	size_t len;
+	size_t len = 0;
 	struct stat st;
 	int nbargs, path_end, lineno = 0;
 	nod_info *ni;
 	inode *pnode;
 
-	fstat(fileno(fh), &st);
+	if(fstat(fileno(fh), &st))
+		perror_msg_and_die("device table status");
 	ctime = fs_timestamp;
 	mtime = st.st_mtime;
 	while(getline(&line, &len, fh) >= 0)
@@ -3366,7 +3348,9 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 		}
 		/* A hash within the pathname is literal; comments may precede
 		 * the pathname or follow it. %n includes any leading whitespace. */
-		nbargs = sscanf(line, "%" SCANF_PREFIX "s%n", SCANF_STRING(path), &path_end);
+		path = malloc(512);
+		if(!path) error_msg_and_die(memory_exhausted);
+		nbargs = sscanf(line, "%511s%n", path, &path_end);
 		if(nbargs < 1 || path[0] == '#')
 			continue;
 		if((c = strchr(line + path_end, '#')))
@@ -3496,6 +3480,8 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 			}
 		}
 	}
+	if(!feof(fh))
+		perror_msg_and_die("reading device table");
 	if (line)
 		free(line);
 	if (path) 
