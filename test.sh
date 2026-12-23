@@ -138,7 +138,7 @@ fi
 if [ -x ./test-internals ]; then
 	echo "Testing forced byte-swap paths"
 	./test-internals
-	for fixture in truncated-xattr long-xattr double-free; do
+	for fixture in truncated-xattr long-xattr double-free directory-limit link-limit; do
 		if ./test-internals "$fixture"; then
 			echo "invalid internal fixture was accepted: $fixture"
 			exit 1

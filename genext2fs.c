@@ -289,6 +289,7 @@ static uint32 fixed_uid, fixed_gid;
 // direct/indirect block addresses
 
 #define EXT2_NDIR_BLOCKS   11                    // direct blocks
+#define EXT2_LINK_MAX      32000
 #define EXT2_IND_BLOCK     12                    // indirect block
 #define EXT2_DIND_BLOCK    13                    // double indirect block
 #define EXT2_TIND_BLOCK    14                    // triple indirect block
@@ -1926,6 +1927,14 @@ extend_inode_blk(filesystem *fs, inode_pos *ipos, block b, int amount)
 }
 
 // link an entry (inode #) to a directory
+static uint32
+next_directory_size(uint32 size)
+{
+	if(size > UINT32_MAX - BLOCKSIZE)
+		error_msg_and_die("directory size exceeds ext2 limit");
+	return size + BLOCKSIZE;
+}
+
 static void
 add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 {
@@ -1933,7 +1942,7 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 	uint32 bk;
 	directory *d;
 	dirwalker dw;
-	uint32 reclen, nlen;
+	uint32 reclen, nlen, new_size;
 	inode *node;
 	inode *pnode;
 	nod_info *dni, *ni;
@@ -1950,6 +1959,10 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 	reclen = sizeof(directory) + rndup(nlen, 4);
 	if(nlen > 255 || reclen > BLOCKSIZE)
 		error_msg_and_die("bad name '%s' (too long)", name);
+	node = get_nod(fs, nod, &ni);
+	if(node->i_links_count >= EXT2_LINK_MAX)
+		error_msg_and_die("too many links to inode %u", nod);
+	put_nod(ni);
 	init_bw(&bw);
 	lbw = bw;
 	while((bk = walk_bw(fs, dnod, &bw, 0, 0)) != WALK_END) // for all blocks in dir
@@ -1984,6 +1997,7 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 		lbw = bw;
 	}
 	// we found no free entry in the directory, so we add a block
+	new_size = next_directory_size(pnode->i_size);
 	node = get_nod(fs, nod, &ni);
 	d = new_dir(fs, nod, name, nlen, &dw);
 	node->i_links_count++;
@@ -1995,7 +2009,7 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 	inode_pos_finish(fs, &ipos);
 
 	put_dir(&dw);
-	pnode->i_size += BLOCKSIZE;
+	pnode->i_size = new_size;
 out:
 	put_nod(dni);
 }

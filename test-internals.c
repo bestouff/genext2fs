@@ -127,6 +127,22 @@ main(int argc, char **argv)
 	assert(parse_scaled_int("16777217") == 16777217);
 	assert(parse_scaled_int("2147483647") == INT_MAX);
 	if(argc > 1) {
+		if(!strcmp(argv[1], "directory-limit")) {
+			assert(next_directory_size(UINT32_MAX - BLOCKSIZE) == UINT32_MAX);
+			next_directory_size(UINT32_MAX - BLOCKSIZE + 1);
+			abort();
+		}
+		if(!strcmp(argv[1], "link-limit")) {
+			filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
+			nod_info *ni;
+			inode *node = get_nod(fs, EXT2_ROOT_INO, &ni);
+			node->i_links_count = EXT2_LINK_MAX - 1;
+			add2dir(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, "last-link");
+			assert(node->i_links_count == EXT2_LINK_MAX);
+			put_nod(ni);
+			add2dir(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, "extra-link");
+			abort();
+		}
 		if(!strcmp(argv[1], "double-free")) {
 			filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
 			uint32 bk = alloc_blk(fs, EXT2_ROOT_INO);
