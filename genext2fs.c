@@ -2274,6 +2274,10 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 
 	nod = alloc_nod(fs);
 	node = get_nod(fs, nod, &ni);
+	/* alloc_nod() can hand out an inode that was used in a starting
+	 * image; clear it so stale i_links_count/i_size/i_block[]/i_blocks/
+	 * i_dtime/i_flags/i_file_acl are not inherited. */
+	memset(node, 0, sizeof(*node));
 	node->i_mode = mode;
 	add2dir(fs, parent_nod, nod, name);
 	switch(mode & FM_IFMT)
