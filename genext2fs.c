@@ -2597,9 +2597,15 @@ set_xattrs(filesystem *fs, uint32 nod, struct xattr_item *items, int count)
 			error_msg("unsupported xattr prefix: %s (skipping)", items[i].name);
 			continue;
 		}
-		name_len = strlen(suffix);
 		val_size = items[i].value_len;
 
+		/* e_name_len is a uint8; reject longer suffixes instead of
+		 * silently truncating them modulo 256. */
+		if (strlen(suffix) > 255) {
+			error_msg("xattr name too long, skipping %s", items[i].name);
+			continue;
+		}
+		name_len = strlen(suffix);
 		/* A value must fit inside the xattr block. Rejecting oversized
 		 * values also keeps the EXT2_XATTR_SIZE rounding from wrapping
 		 * uint32 arithmetic and bypassing the bounds check below. */
