@@ -756,39 +756,11 @@ typedef struct {
 	uint32 reserved[239];
 } journal_superblock;
 
-/* blockwalker fields:
-   The blockwalker is used to access all the blocks of a file (including
-   the indirection blocks) through repeated calls to walk_bw.  
-   
-   bpdir -> index into the inode->i_block[]. Indicates level of indirection.
-   bnum -> total number of blocks so far accessed. including indirection
-           blocks.
-   bpind,bpdind,bptind -> index into indirection blocks.
-   
-   bpind, bpdind, bptind do *NOT* index into single, double and triple
-   indirect blocks resp. as you might expect from their names. Instead 
-   they are in order the 1st, 2nd & 3rd index to be used
-   
-   As an example..
-   To access data block number 70000:
-        bpdir: 15 (we are doing triple indirection)
-        bpind: 0 ( index into the triple indirection block)
-        bpdind: 16 ( index into the double indirection block)
-        bptind: 99 ( index into the single indirection block)
-	70000 = 12 + 256 + 256*256 + 16*256 + 100 (indexing starts from zero)
-
-   So,for double indirection bpind will index into the double indirection 
-   block and bpdind into the single indirection block. For single indirection
-   only bpind will be used.
-*/
-   
+/* Logical position and allocated-block accounting are independent. */
 typedef struct
 {
+	unsigned long long logical;
 	uint32 bnum;
-	uint32 bpdir;
-	uint32 bpind;
-	uint32 bpdind;
-	uint32 bptind;
 } blockwalker;
 
 #define HDLINK_CNT   16
@@ -1743,275 +1715,98 @@ static inline void
 init_bw(blockwalker *bw)
 {
 	bw->bnum = 0;
-	bw->bpdir = EXT2_INIT_BLOCK;
+	bw->logical = 0;
 }
 
-// return next block of inode (WALK_END for end)
-// if *create>0, append a newly allocated block at the end
-// if *create<0, free the block - warning, the metadata blocks contents is
-//				  used after being freed, so once you start
-//				  freeing blocks don't stop until the end of
-//				  the file. moreover, i_blocks isn't updated.
-// if hole!=0, create a hole in the file
+/* Return one logical data block, including zero for a hole. Appends use the
+ * caller's position; reads and truncation stop at the inode's logical size.
+ * During truncation, freed metadata remains readable until the walk ends. */
 static uint32
 walk_bw(filesystem *fs, uint32 nod, blockwalker *bw, int32 *create, uint32 hole)
 {
-	uint32 *bkref = 0;
+	unsigned long long size, offset = bw->logical, span = 1;
+	uint32 acl_blocks, data_blocks, *bkref;
 	uint32 bk = 0;
-	blkmap_info *bmi1 = NULL, *bmi2 = NULL, *bmi3 = NULL;
-	uint32 *b;
-	int extend = 0, reduce = 0;
+	blkmap_info *maps[3];
+	unsigned int depth, level, nmaps = 0;
+	int extend = create && *create > 0;
+	int reduce = create && *create < 0;
 	inode *inod;
 	nod_info *ni;
-	uint32 *iblk;
 
-	if(create && (*create) < 0)
-		reduce = 1;
 	inod = get_nod(fs, nod, &ni);
-	/* i_blocks counts data, indirect, and external xattr blocks, but
-	 * walk_bw advances through only data and indirect blocks. Exclude
-	 * the xattr block (genext2fs always allocates a single block for
-	 * attributes) so traversal stops after the last data block. */
-	if(bw->bnum >= (inod->i_blocks - (inod->i_file_acl ? INOBLK : 0)) / INOBLK)
-	{
-		if(create && (*create) > 0)
-		{
-			(*create)--;
-			extend = 1;
-		}
-		else
-		{
-			put_nod(ni);
-			return WALK_END;
-		}
+	acl_blocks = inod->i_file_acl ? INOBLK : 0;
+	if(inod->i_blocks < acl_blocks || (inod->i_blocks - acl_blocks) % INOBLK)
+		error_msg_and_die("invalid block count in inode %u", nod);
+	data_blocks = (inod->i_blocks - acl_blocks) / INOBLK;
+	size = inod->i_size;
+	if((inod->i_mode & FM_IFMT) == FM_IFREG)
+		size |= (unsigned long long)inod->i_dir_acl << 32;
+	if((inod->i_mode & FM_IFMT) == FM_IFLNK && !data_blocks)
+		size = 0; /* Inline symlink, including one with external attributes. */
+	if(!extend && bw->logical >= size / BLOCKSIZE + (size % BLOCKSIZE != 0)) {
+		if(bw->bnum != data_blocks)
+			error_msg_and_die("block count does not match size in inode %u", nod);
+		put_nod(ni);
+		return WALK_END;
 	}
-	iblk = inod->i_block;
-	// first direct block
-	if(bw->bpdir == EXT2_INIT_BLOCK)
-	{
-		bkref = &iblk[bw->bpdir = 0];
-		if(extend) // allocate first block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free first block
-			free_blk(fs, *bkref);
-	}
-	// direct block
-	else if(bw->bpdir < EXT2_NDIR_BLOCKS)
-	{
-		bkref = &iblk[++bw->bpdir];
-		if(extend) // allocate block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free block
-			free_blk(fs, *bkref);
-	}
-	// first block in indirect block
-	else if(bw->bpdir == EXT2_NDIR_BLOCKS)
-	{
-		bw->bnum++;
-		bw->bpdir = EXT2_IND_BLOCK;
-		bw->bpind = 0;
-		if(extend) // allocate indirect block
-			iblk[bw->bpdir] = alloc_blk(fs,nod);
-		if(reduce) // free indirect block
-			free_blk(fs, iblk[bw->bpdir]);
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		bkref = &b[bw->bpind];
-		if(extend) // allocate first block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free first block
-			free_blk(fs, *bkref);
-	}
-	// block in indirect block
-	else if((bw->bpdir == EXT2_IND_BLOCK) && (bw->bpind < BLOCKSIZE/4 - 1))
-	{
-		bw->bpind++;
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		bkref = &b[bw->bpind];
-		if(extend) // allocate block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free block
-			free_blk(fs, *bkref);
-	}
-	// first block in first indirect block in first double indirect block
-	else if(bw->bpdir == EXT2_IND_BLOCK)
-	{
-		bw->bnum += 2;
-		bw->bpdir = EXT2_DIND_BLOCK;
-		bw->bpind = 0;
-		bw->bpdind = 0;
-		if(extend) // allocate double indirect block
-			iblk[bw->bpdir] = alloc_blk(fs,nod);
-		if(reduce) // free double indirect block
-			free_blk(fs, iblk[bw->bpdir]);
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		if(extend) // allocate first indirect block
-			b[bw->bpind] = alloc_blk(fs,nod);
-		if(reduce) // free  firstindirect block
-			free_blk(fs, b[bw->bpind]);
-		b = get_blkmap(fs, b[bw->bpind], &bmi2);
-		bkref = &b[bw->bpdind];
-		if(extend) // allocate first block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free first block
-			free_blk(fs, *bkref);
-	}
-	// block in indirect block in double indirect block
-	else if((bw->bpdir == EXT2_DIND_BLOCK) && (bw->bpdind < BLOCKSIZE/4 - 1))
-	{
-		bw->bpdind++;
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		b = get_blkmap(fs, b[bw->bpind], &bmi2);
-		bkref = &b[bw->bpdind];
-		if(extend) // allocate block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free block
-			free_blk(fs, *bkref);
-	}
-	// first block in indirect block in double indirect block
-	else if((bw->bpdir == EXT2_DIND_BLOCK) && (bw->bpind < BLOCKSIZE/4 - 1))
-	{
-		bw->bnum++;
-		bw->bpdind = 0;
-		bw->bpind++;
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		if(extend) // allocate indirect block
-			b[bw->bpind] = alloc_blk(fs,nod);
-		if(reduce) // free indirect block
-			free_blk(fs, b[bw->bpind]);
-		b = get_blkmap(fs, b[bw->bpind], &bmi2);
-		bkref = &b[bw->bpdind];
-		if(extend) // allocate first block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free first block
-			free_blk(fs, *bkref);
-	}
+	if(extend && inod->i_blocks > UINT32_MAX - 4 * INOBLK)
+		error_msg_and_die("too many blocks in inode %u", nod);
 
-	/* Adding support for triple indirection */
-	/* Just starting triple indirection. Allocate the indirection
-	   blocks and the first data block
-	 */
-	else if (bw->bpdir == EXT2_DIND_BLOCK) 
-	{
-	  	bw->bnum += 3;
-		bw->bpdir = EXT2_TIND_BLOCK;
-		bw->bpind = 0;
-		bw->bpdind = 0;
-		bw->bptind = 0;
-		if(extend) // allocate triple indirect block
-			iblk[bw->bpdir] = alloc_blk(fs,nod);
-		if(reduce) // free triple indirect block
-			free_blk(fs, iblk[bw->bpdir]);
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		if(extend) // allocate first double indirect block
-			b[bw->bpind] = alloc_blk(fs,nod);
-		if(reduce) // free first double indirect block
-			free_blk(fs, b[bw->bpind]);
-		b = get_blkmap(fs, b[bw->bpind], &bmi2);
-		if(extend) // allocate first indirect block
-			b[bw->bpdind] = alloc_blk(fs,nod);
-		if(reduce) // free first indirect block
-			free_blk(fs, b[bw->bpdind]);
-		b = get_blkmap(fs, b[bw->bpdind], &bmi3);
-		bkref = &b[bw->bptind];
-		if(extend) // allocate first data block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free first block
-			free_blk(fs, *bkref);
+	if(offset < EXT2_IND_BLOCK) {
+		depth = 0;
+		bkref = &inod->i_block[offset];
+	} else {
+		offset -= EXT2_IND_BLOCK;
+		for(depth = 1; depth <= 3; depth++) {
+			span *= ADDR_PER_BLOCK;
+			if(offset < span) break;
+			offset -= span;
+		}
+		if(depth > 3)
+			error_msg_and_die("file too big");
+		bkref = &inod->i_block[EXT2_IND_BLOCK + depth - 1];
 	}
-	/* Still processing a single indirect block down the indirection
-	   chain.Allocate a data block for it
-	 */
-	else if ( (bw->bpdir == EXT2_TIND_BLOCK) && 
-		  (bw->bptind < BLOCKSIZE/4 -1) )
-	{
-		bw->bptind++;
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		b = get_blkmap(fs, b[bw->bpind], &bmi2);
-		b = get_blkmap(fs, b[bw->bpdind], &bmi3);
-		bkref = &b[bw->bptind];
-		if(extend) // allocate data block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free block
-			free_blk(fs, *bkref);
+	for(level = depth; level; level--) {
+		uint32 *map;
+		if(!*bkref && extend) {
+			*bkref = alloc_blk(fs, nod);
+			inod->i_blocks += INOBLK;
+			/* Appending within a previously absent sparse subtree. */
+			if(offset != 0) bw->bnum++;
+		}
+		if(!*bkref) goto out; /* The remaining subtree consists of holes. */
+		if(offset == 0) {
+			bw->bnum++;
+			if(reduce) free_blk(fs, *bkref);
+		}
+		map = get_blkmap(fs, *bkref, &maps[nmaps++]);
+		span /= ADDR_PER_BLOCK;
+		bkref = &map[offset / span];
+		offset %= span;
 	}
-	/* Finished processing a single indirect block. But still in the 
-	   same double indirect block. Allocate new single indirect block
-	   for it and a data block
-	 */
-	else if ( (bw->bpdir == EXT2_TIND_BLOCK) &&
-		  (bw->bpdind < BLOCKSIZE/4 -1) )
-	{
-		bw->bnum++;
-		bw->bptind = 0;
-		bw->bpdind++;
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		b = get_blkmap(fs, b[bw->bpind], &bmi2);
-		if(extend) // allocate single indirect block
-			b[bw->bpdind] = alloc_blk(fs,nod);
-		if(reduce) // free indirect block
-			free_blk(fs, b[bw->bpdind]);
-		b = get_blkmap(fs, b[bw->bpdind], &bmi3);
-		bkref = &b[bw->bptind];
-		if(extend) // allocate first data block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free first block
-			free_blk(fs, *bkref);
+	if(extend) {
+		if(*bkref)
+			error_msg_and_die("attempt to overwrite block in inode %u", nod);
+		*bkref = hole ? 0 : alloc_blk(fs, nod);
+		if(*bkref) inod->i_blocks += INOBLK;
 	}
-	/* Finished processing a double indirect block. Allocate the next
-	   double indirect block and the single,data blocks for it
-	 */
-	else if ( (bw->bpdir == EXT2_TIND_BLOCK) && 
-		  (bw->bpind < BLOCKSIZE/4 - 1) )
-	{
-		bw->bnum += 2;
-		bw->bpdind = 0;
-		bw->bptind = 0;
-		bw->bpind++;
-		b = get_blkmap(fs, iblk[bw->bpdir], &bmi1);
-		if(extend) // allocate double indirect block
-			b[bw->bpind] = alloc_blk(fs,nod);
-		if(reduce) // free double indirect block
-			free_blk(fs, b[bw->bpind]);
-		b = get_blkmap(fs, b[bw->bpind], &bmi2);
-		if(extend) // allocate single indirect block
-			b[bw->bpdind] = alloc_blk(fs,nod);
-		if(reduce) // free indirect block
-			free_blk(fs, b[bw->bpdind]);
-		b = get_blkmap(fs, b[bw->bpdind], &bmi3);
-		bkref = &b[bw->bptind];
-		if(extend) // allocate first block
-			*bkref = hole ? 0 : alloc_blk(fs,nod);
-		if(reduce) // free first block
-			free_blk(fs, *bkref);
-	}
-	else
-		error_msg_and_die("file too big !"); 
-	/* End change for walking triple indirection */
-
 	bk = *bkref;
-	if (bmi3)
-		put_blkmap(bmi3);
-	if (bmi2)
-		put_blkmap(bmi2);
-	if (bmi1)
-		put_blkmap(bmi1);
-
-	if(bk)
-	{
+	if(bk) {
 		blk_info *bi;
 		gd_info *gi;
-		uint8 *block;
+		uint8 *bitmap;
 		bw->bnum++;
-		block = GRP_GET_BLOCK_BITMAP(fs,bk,&bi,&gi);
-		if(!reduce && !allocated(block, GRP_BBM_OFFSET(fs,bk)))
-			error_msg_and_die("[block %d of inode %d is unallocated !]", bk, nod);
+		if(reduce) free_blk(fs, bk);
+		bitmap = GRP_GET_BLOCK_BITMAP(fs, bk, &bi, &gi);
+		if(!reduce && !allocated(bitmap, GRP_BBM_OFFSET(fs, bk)))
+			error_msg_and_die("block %u of inode %u is unallocated", bk, nod);
 		GRP_PUT_BLOCK_BITMAP(bi, gi);
 	}
-	if(extend)
-		/* bw->bnum counts only data and indirect blocks; keep the
-		 * external xattr block (subtracted at the walk endpoint above)
-		 * in i_blocks so later walks stop at the right block. */
-		inod->i_blocks = bw->bnum * INOBLK + (inod->i_file_acl ? INOBLK : 0);
+out:
+	while(nmaps) put_blkmap(maps[--nmaps]);
+	bw->logical++;
+	if(extend) (*create)--;
 	put_nod(ni);
 	return bk;
 }
@@ -2045,7 +1840,10 @@ inode_pos_init(filesystem *fs, inode_pos *ipos, uint32 nod, int op,
 		int32 create = -1;
 		while(walk_bw(fs, nod, &ipos->bw, &create, 0) != WALK_END)
 			/*nop*/;
-		ipos->inod->i_blocks = 0;
+		ipos->inod->i_blocks = ipos->inod->i_file_acl ? INOBLK : 0;
+		ipos->inod->i_size = 0;
+		ipos->inod->i_dir_acl = 0;
+		memset(ipos->inod->i_block, 0, sizeof(ipos->inod->i_block));
 	}
 
 	if (endbw)
@@ -4299,7 +4097,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	itab0->i_ctime = fs_timestamp;
 	itab0->i_mtime = fs_timestamp;
 	itab0->i_atime = fs_timestamp;
-	itab0->i_size = BLOCKSIZE;
+	itab0->i_size = 0;
 	itab0->i_links_count = 2;
 	put_nod(ni);
 
@@ -4308,6 +4106,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	next_dir(&dw); // Force the data into the buffer
 	inode_pos_init(fs, &ipos, EXT2_ROOT_INO, INODE_POS_EXTEND, NULL);
 	extend_inode_blk(fs, &ipos, dir_data(&dw), 1);
+	ipos.inod->i_size = BLOCKSIZE;
 	inode_pos_finish(fs, &ipos);
 	put_dir(&dw);
 
