@@ -3143,7 +3143,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		free(longlink);
 #else
 	int r;
-	uint32 nod, lnknod;
+	uint32 nod, lnknod, existing_nod;
 	struct archive *a;
 	struct archive_entry *entry;
 	char *path2, *path3, *dir, *name, *lnk;
@@ -3243,8 +3243,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			uid = gid = 0;
 		if (squash_perms)
 			mode &= ~(FM_IRWXG | FM_IRWXO);
-		if(find_dir(fs, nod, name))
-			chmod_fs(fs, nod, mode, uid, gid);
+		if((existing_nod = find_dir(fs, nod, name)))
+			chmod_fs(fs, existing_nod, mode, uid, gid);
 			// FIXME: if the entry is a regular file, update
 			// content
 		else {
