@@ -5000,14 +5000,20 @@ main(int argc, char **argv)
 				fsin = optarg;
 				break;
 			case 'd':
+				if(nlayers >= MAX_DOPT)
+					error_msg_and_die("too many -d/-D/-a options (max %d)", MAX_DOPT);
 				layers[nlayers].type = FSLAYER_DIR;
 				layers[nlayers++].path = optarg;
 				break;
 			case 'D':
+				if(nlayers >= MAX_DOPT)
+					error_msg_and_die("too many -d/-D/-a options (max %d)", MAX_DOPT);
 				layers[nlayers].type = FSLAYER_TABLE;
 				layers[nlayers++].path = optarg;
 				break;
 			case 'a':
+				if(nlayers >= MAX_DOPT)
+					error_msg_and_die("too many -d/-D/-a options (max %d)", MAX_DOPT);
 				layers[nlayers].type = FSLAYER_TAR;
 				layers[nlayers++].path = optarg;
 				break;
@@ -5044,6 +5050,8 @@ main(int argc, char **argv)
 				creator_os = lookup_creator_os(optarg);
 				break;
 			case 'g':
+				if(gidx >= MAX_GOPT)
+					error_msg_and_die("too many -g options (max %d)", MAX_GOPT);
 				gopt[gidx++] = optarg;
 				break;
 			case 'e':

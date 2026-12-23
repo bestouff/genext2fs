@@ -332,6 +332,27 @@ debugfs -R 'stat /sym' "$test_img" 2>/dev/null | grep -q 'Fast link dest: "short
 echo "  USTAR prefix and GNU K long hardlink: PASS"
 gen_cleanup
 
+# Repeating -d/-D/-a or -g beyond the fixed option arrays used to
+# overwrite the stack.
+echo "Testing option count limits"
+gen_setup
+opts=
+for i in $(seq 1 129); do opts="$opts -d $test_dir"; done
+if ./genext2fs -B 1024 -b 100 -m 0 -f $opts "$test_img" > "$test_dir/log" 2>&1; then
+	echo "  too many -d options: FAIL (unexpected success)"
+	exit 1
+fi
+grep -q 'too many -d/-D/-a options' "$test_dir/log"
+opts=
+for i in $(seq 1 129); do opts="$opts -g /"; done
+if ./genext2fs -B 1024 -b 100 -m 0 -N 32 -f $opts "$test_img" > "$test_dir/log" 2>&1; then
+	echo "  too many -g options: FAIL (unexpected success)"
+	exit 1
+fi
+grep -q 'too many -g options' "$test_dir/log"
+echo "  option count limits: PASS"
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null
