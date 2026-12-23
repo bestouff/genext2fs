@@ -385,6 +385,34 @@ fi
 echo "  default -x timestamp: PASS"
 gen_cleanup
 
+# A crafted superblock must not cause a division by zero or reads past the
+# input file when loading a starting image.
+echo "Testing superblock geometry validation"
+gen_setup
+./genext2fs -B 1024 -m 0 -N 32 -b 60 -f "$test_dir/start.img"
+mkdir "$test_dir/add"
+echo hi > "$test_dir/add/f"
+mkbad() { # name offset bytes
+	cp "$test_dir/start.img" "$test_dir/$1.img"
+	printf "$3" | dd of="$test_dir/$1.img" bs=1 seek=$((1024 + $2)) conv=notrunc 2>/dev/null
+}
+mkbad bpg0 32 '\000\000\000\000'
+mkbad ipg0 40 '\000\000\000\000'
+mkbad bigblocks 4 '\100\102\017\000'
+for t in bpg0 ipg0 bigblocks; do
+	if ./genext2fs -x "$test_dir/$t.img" -d "$test_dir/add" "$test_dir/out.img" > "$test_dir/log" 2>&1; then
+		echo "  bad superblock $t: FAIL (unexpected success)"
+		exit 1
+	fi
+	if ! grep -q 'invalid\|smaller than' "$test_dir/log"; then
+		cat "$test_dir/log"
+		echo "  bad superblock $t: FAIL (wrong diagnostic)"
+		exit 1
+	fi
+done
+echo "  superblock geometry: PASS"
+gen_cleanup
+
 # A device table count smaller than start used to underflow stats->ninodes.
 echo "Testing device table start greater than count"
 gen_setup

@@ -4312,6 +4312,23 @@ load_fs(FILE *fh, int swapit, char *fname)
 			error_msg_and_die("Unsupported ro compat features");
 	}
 
+	/* Validate geometry so later block/inode lookups cannot divide by
+	 * zero, allocate absurd hint arrays, or read past the input file. */
+	if (fs->sb->s_blocks_per_group == 0 ||
+	    fs->sb->s_blocks_per_group > 8 * BLOCKSIZE)
+		error_msg_and_die("invalid blocks per group in starting image");
+	if (fs->sb->s_inodes_per_group == 0 ||
+	    fs->sb->s_inodes_per_group > 8 * BLOCKSIZE)
+		error_msg_and_die("invalid inodes per group in starting image");
+	if (fs->sb->s_first_data_block > 1 ||
+	    fs->sb->s_blocks_count <= fs->sb->s_first_data_block)
+		error_msg_and_die("invalid block count in starting image");
+	if (fs->sb->s_blocks_count > (uint32)fssize)
+		error_msg_and_die("starting image smaller than its block count");
+	if (fs->sb->s_inodes_count == 0 ||
+	    GRP_GROUP_OF_INODE(fs, fs->sb->s_inodes_count) >= GRP_NBGROUPS(fs))
+		error_msg_and_die("invalid inode count in starting image");
+
 	set_file_size(fs);
 
 	// allocation hint arrays for O(1) amortized block/inode allocation
