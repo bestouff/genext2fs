@@ -343,8 +343,8 @@ static uint32 fixed_uid, fixed_gid;
 
 // Number of groups in the filesystem
 #define GRP_NBGROUPS(fs) \
-	(((fs)->sb->s_blocks_count - fs->sb->s_first_data_block + \
-	  (fs)->sb->s_blocks_per_group - 1) / (fs)->sb->s_blocks_per_group)
+	(1 + ((fs)->sb->s_blocks_count - (fs)->sb->s_first_data_block - 1) / \
+	 (fs)->sb->s_blocks_per_group)
 
 // Get group block bitmap (bbm) given the group number
 #define GRP_GET_GROUP_BBM(fs,grp,bi) (get_blk((fs),(grp)->bg_block_bitmap,(bi)))
@@ -1328,6 +1328,9 @@ get_nod(filesystem *fs, uint32 nod, nod_info **rni)
 	offset %= INODES_PER_BLOCK;
 	grp = GRP_GROUP_OF_INODE(fs,nod);
 	gd = get_gd(fs, grp, &gi);
+	if(gd->bg_inode_table >= fs->sb->s_blocks_count ||
+	   boffset >= fs->sb->s_blocks_count - gd->bg_inode_table)
+		error_msg_and_die("inode table out of range in group %u", grp);
 	ni->b = get_blk(fs, gd->bg_inode_table + boffset, &ni->bi);
 	ni->itab = ((inode *) ni->b) + offset;
 	if (fs->swapit)
@@ -1538,28 +1541,46 @@ dir_set_name(dirwalker *dw, const char *name, int nlen)
 // hint (if non-NULL) points to the byte offset to start scanning from,
 // and is updated on success for amortized O(1) sequential allocation
 static uint32
-allocate(block b, uint32 item, uint32 *hint)
+allocate(block b, uint32 item, uint32 *hint, uint32 limit)
 {
+	if(limit > BLOCKSIZE * 8 || item > limit)
+		error_msg_and_die("bitmap allocation out of range");
 	if(!item)
 	{
 		uint32 i;
 		uint32 start = hint ? *hint : 0;
-		for(i = start; i < BLOCKSIZE; i++)
+		for(i = start; i < (limit + 7) / 8; i++)
 		{
 			uint8 bits = b[i];
 			if(bits != (uint8)-1)
 			{
 				item = i * 8 + __builtin_ctz(~bits) + 1;
+				if(item > limit) return 0;
 				break;
 			}
 		}
-		if(i == BLOCKSIZE)
+		if(!item)
 			return 0;
 		if(hint)
 			*hint = i;
 	}
 	b[(item-1) / 8] |= (1 << ((item-1) % 8));
 	return item;
+}
+
+static uint32
+group_block_count(filesystem *fs, uint32 group)
+{
+	uint32 first = fs->sb->s_first_data_block + group * fs->sb->s_blocks_per_group;
+	return MIN(fs->sb->s_blocks_per_group, fs->sb->s_blocks_count - first);
+}
+
+static uint32
+group_inode_count(filesystem *fs, uint32 group)
+{
+	unsigned long long first = (unsigned long long)group * fs->sb->s_inodes_per_group;
+	if(first >= fs->sb->s_inodes_count) return 0;
+	return MIN(fs->sb->s_inodes_per_group, fs->sb->s_inodes_count - first);
 }
 
 // deallocate a given block/inode
@@ -1582,22 +1603,20 @@ alloc_blk(filesystem *fs, uint32 nod)
 	grp = GRP_GROUP_OF_INODE(fs,nod);
 	nbgroups = GRP_NBGROUPS(fs);
 	gd = get_gd(fs, grp, &gi);
-	if (gd->bg_free_blocks_count)
+	if (gd->bg_free_blocks_count) {
 		bk = allocate(GRP_GET_GROUP_BBM(fs, gd, &bi), 0,
-			      &fs->blk_alloc_hint[grp]);
-	else
-		bk = 0;
-	if (bk)
+			      &fs->blk_alloc_hint[grp], group_block_count(fs, grp));
 		GRP_PUT_GROUP_BBM(bi);
+	}
 	put_gd(gi);
 	if (!bk) {
 		for (grp=0; grp<nbgroups && !bk; grp++) {
 			gd = get_gd(fs, grp, &gi);
-			if (gd->bg_free_blocks_count)
+			if (gd->bg_free_blocks_count) {
 				bk = allocate(GRP_GET_GROUP_BBM(fs, gd, &bi), 0,
-					      &fs->blk_alloc_hint[grp]);
-			if (bk)
+					      &fs->blk_alloc_hint[grp], group_block_count(fs, grp));
 				GRP_PUT_GROUP_BBM(bi);
+			}
 			put_gd(gi);
 		}
 		grp--;
@@ -1682,10 +1701,11 @@ alloc_nod(filesystem *fs)
 		} else
 			put_gd(gi);
 	}
-	if (!(nod = allocate(GRP_GET_GROUP_IBM(fs, bestgd, &bi), 0,
-			     &fs->ino_alloc_hint[best_group])))
-		error_msg_and_die("couldn't allocate an inode (no free inode)");
+	nod = allocate(GRP_GET_GROUP_IBM(fs, bestgd, &bi), 0,
+		       &fs->ino_alloc_hint[best_group], group_inode_count(fs, best_group));
 	GRP_PUT_GROUP_IBM(bi);
+	if(!nod)
+		error_msg_and_die("couldn't allocate an inode (no free inode)");
 	if(!(bestgd->bg_free_inodes_count--))
 		error_msg_and_die("group descr. free blocks count == 0 (corrupted fs?)");
 	put_gd(bestgi);
@@ -4115,22 +4135,22 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 		//non-filesystem blocks
 		for(j = gd->bg_free_blocks_count
 		        + grp_overhead + 1; j <= BLOCKSIZE * 8; j++)
-			allocate(bbm, j, NULL); 
+			allocate(bbm, j, NULL, BLOCKSIZE * 8);
 		//system blocks
 		for(j = 1; j <= grp_overhead; j++)
-			allocate(bbm, j, NULL); 
+			allocate(bbm, j, NULL, BLOCKSIZE * 8);
 		GRP_PUT_GROUP_BBM(bi);
 
 		/* Inode bitmap */
 		ibm = GRP_GET_GROUP_IBM(fs, gd, &bi);
 		//non-filesystem inodes
 		for(j = fs->sb->s_inodes_per_group+1; j <= BLOCKSIZE * 8; j++)
-			allocate(ibm, j, NULL);
+			allocate(ibm, j, NULL, BLOCKSIZE * 8);
 
 		//system inodes
 		if(i == 0)
 			for(j = 1; j < EXT2_FIRST_INO; j++)
-				allocate(ibm, j, NULL);
+				allocate(ibm, j, NULL, BLOCKSIZE * 8);
 		GRP_PUT_GROUP_IBM(bi);
 		put_gd(gi);
 	}
@@ -4254,10 +4274,10 @@ load_fs(FILE *fh, int swapit, char *fname)
 	if (fs->sb->s_inodes_per_group == 0 ||
 	    fs->sb->s_inodes_per_group > 8 * BLOCKSIZE)
 		error_msg_and_die("invalid inodes per group in starting image");
-	if (fs->sb->s_first_data_block > 1 ||
+	if (fs->sb->s_first_data_block != (BLOCKSIZE == 1024) ||
 	    fs->sb->s_blocks_count <= fs->sb->s_first_data_block)
 		error_msg_and_die("invalid block count in starting image");
-	if (fs->sb->s_blocks_count > (uint32)fssize)
+	if ((unsigned long long)fs->sb->s_blocks_count > (unsigned long long)fssize)
 		error_msg_and_die("starting image smaller than its block count");
 	if (fs->sb->s_inodes_count == 0 ||
 	    GRP_GROUP_OF_INODE(fs, fs->sb->s_inodes_count) >= GRP_NBGROUPS(fs))
@@ -4268,6 +4288,30 @@ load_fs(FILE *fh, int swapit, char *fname)
 	// allocation hint arrays for O(1) amortized block/inode allocation
 	{
 		uint32 nbgroups = GRP_NBGROUPS(fs);
+		uint32 group, table_blocks = (fs->sb->s_inodes_per_group + INODES_PER_BLOCK - 1) / INODES_PER_BLOCK;
+		uint32 gdt_blocks = (nbgroups - 1) / GDS_PER_BLOCK + 1;
+		if(gdt_blocks > fs->sb->s_blocks_count - GDS_START)
+			error_msg_and_die("group descriptor table exceeds starting image");
+		for(group = 0; group < nbgroups; group++) {
+			gd_info *gi;
+			groupdescriptor *gd = get_gd(fs, group, &gi);
+			uint32 first = fs->sb->s_first_data_block + group * fs->sb->s_blocks_per_group;
+			uint32 end = first + group_block_count(fs, group);
+			uint32 table = gd->bg_inode_table;
+			if(gd->bg_block_bitmap < first || gd->bg_block_bitmap >= end ||
+			   gd->bg_inode_bitmap < first || gd->bg_inode_bitmap >= end ||
+			   table < first || table >= end || table_blocks > end - table)
+				error_msg_and_die("metadata out of range in group %u", group);
+			if(gd->bg_block_bitmap == gd->bg_inode_bitmap ||
+			   (gd->bg_block_bitmap >= table && gd->bg_block_bitmap - table < table_blocks) ||
+			   (gd->bg_inode_bitmap >= table && gd->bg_inode_bitmap - table < table_blocks))
+				error_msg_and_die("overlapping metadata in group %u", group);
+			if((!(fs->sb->s_feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER) ||
+			    group_has_super(group)) &&
+			   (1ULL + gdt_blocks + fs->sb->s_reserved_gdt_blocks > end - first))
+				error_msg_and_die("superblock backup exceeds group %u", group);
+			put_gd(gi);
+		}
 		fs->blk_alloc_hint = calloc(nbgroups, sizeof(uint32));
 		fs->ino_alloc_hint = calloc(nbgroups, sizeof(uint32));
 		if (!fs->blk_alloc_hint || !fs->ino_alloc_hint)

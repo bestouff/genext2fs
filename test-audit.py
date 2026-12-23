@@ -121,8 +121,37 @@ def tar_pipe():
     check("pipe.img")
 
 
+def corrupt_groups():
+    generate("-b", 64, "-N", 32, "-m", 0, "-f", "base.img")
+    original = Path("base.img").read_bytes()
+    for field in (0, 4, 8):
+        for value in (64, 0xFFFFFFFF, 0xFFFFFFFE):
+            data = bytearray(original)
+            struct.pack_into("<I", data, 2048 + field, value)
+            Path("bad.img").write_bytes(data)
+            generate("-x", "bad.img", "out.img", ok=False)
+    data = bytearray(original)
+    struct.pack_into("<I", data, 2048 + 8, 63)  # Table crosses image end.
+    Path("bad.img").write_bytes(data)
+    generate("-x", "bad.img", "out.img", ok=False)
+
+    Path("tree").mkdir()
+    Path("tree/new").write_bytes(b"new data")
+    for field in (0, 4):
+        data = bytearray(original)
+        bitmap = struct.unpack_from("<I", data, 2048 + field)[0]
+        # All valid bits occupied, all padding bits free. Both block and inode
+        # allocators must reject these false candidates without touching them.
+        limit = 63 if field == 0 else 32
+        data[bitmap * 1024:(bitmap + 1) * 1024] = bytes(1024)
+        for bit in range(limit):
+            data[bitmap * 1024 + bit // 8] |= 1 << (bit % 8)
+        Path("bad.img").write_bytes(data)
+        generate("-x", "bad.img", "-d", "tree", "out.img", ok=False)
+
+
 if __name__ == "__main__":
-    for test in (sparse_walk, geometry, tar_pipe):
+    for test in (sparse_walk, geometry, tar_pipe, corrupt_groups):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:
