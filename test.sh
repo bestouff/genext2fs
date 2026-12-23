@@ -308,6 +308,30 @@ else
 fi
 gen_cleanup
 
+# USTAR prefix must be joined to the filename with '/', and GNU K long
+# hardlink targets must apply to the following hardlink entry only.
+echo "Testing USTAR long prefix and GNU long hardlink archive entries"
+gen_setup
+echo 'H4sICMIaLGsCA3VzdGFyLnRhcgDt00EKgzAQQNEcxQu0RjOJ50lFQSi22BQ8fkOXShezqCL+t5nZ
+zeIzMWqVRstmjfffmS3neq8ascEU3mzg/UpxyufNOd3UNujvKuvrg/dX/1XcpX+rtkF/qYNvTte/
+1P/iLv374d5d05xU/YPI7/5VWPQX58QUlv5/7/+cun6YL+1jTN2YDAAAAAAAAAAAAAAAOKAPsIvo
+FgAoAAA=' | base64 -d | gzip -dc > "$test_dir/ustar.tar"
+prefix=$(printf '%050d' 0 | tr 0 a)/$(printf '%050d' 0 | tr 0 b)/$(printf '%050d' 0 | tr 0 c)
+./genext2fs -B 1024 -m 0 -b 200 -N 64 -f -a "$test_dir/ustar.tar" "$test_img"
+e2fsck -fn "$test_img"
+debugfs -R "cat /$prefix/file.txt" "$test_img" 2>/dev/null | grep -q 'prefix-content'
+echo 'H4sICC8ZLGsCA2xvbmdoYXJkLnRhcgDt1U0OgjAQBeA5Sk8AHenP1r1cookGjBGSgkZvL4oxxkRx
+0/rT922GAAmL1+FleZbPy7apynWzoTDk6NmUbPl2Pd63VisSJUWw63rnhaBE9R9CkEz+56U2RtFl
+1bW8n1eGWBdcSFZKW5KFtsMQMub+H9z+5XtTz381f+erFbYxWdm39n9BYoH+R/9DULXzy9DfmO5/
++dD/xjCT4BgHMfH+745bipG/tfb9/JmlHvKfdXXrQ/8pEs8fAAAAAAAAAAAAAAD+zwnx7rlyACgA
+AA==' | base64 -d | gzip -dc > "$test_dir/longhard.tar"
+./genext2fs -B 1024 -m 0 -b 300 -N 64 -f -a "$test_dir/longhard.tar" "$test_img"
+e2fsck -fn "$test_img"
+debugfs -R 'stat /hard' "$test_img" 2>/dev/null | grep -q 'Links: 2'
+debugfs -R 'stat /sym' "$test_img" 2>/dev/null | grep -q 'Fast link dest: "short"'
+echo "  USTAR prefix and GNU K long hardlink: PASS"
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null

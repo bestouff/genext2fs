@@ -172,7 +172,7 @@ struct fslayer {
 };
 
 #define TAR_BLOCKSIZE 512
-#define TAR_FULLFILENAME (100 + 155 + 1)
+#define TAR_FULLFILENAME (100 + 155 + 2)
 
 struct tar_header {
 	char filename[100];
@@ -2968,7 +2968,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 	int has_longname = 0;
 	char *longname = NULL;
 	size_t longname_size = 0;
-	int has_longlink = 0;
+	int has_longlink = 0, use_longlink;
 	char *longlink = NULL;
 	size_t longlink_size = 0;
 
@@ -3036,11 +3036,18 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			path = longname;
 			has_longname = 0;
 		} else {
-			strncpy(pathbuf, tarhead->prefix, sizeof tarhead->prefix);
-			strncpy(pathbuf+strnlen(pathbuf, sizeof pathbuf), tarhead->filename, sizeof tarhead->filename);
-			pathbuf[strnlen(pathbuf, sizeof pathbuf - 1)] = '\0';
+			size_t plen = strnlen(tarhead->prefix, sizeof tarhead->prefix);
+			size_t flen = strnlen(tarhead->filename, sizeof tarhead->filename);
+			if (plen) {
+				memcpy(pathbuf, tarhead->prefix, plen);
+				pathbuf[plen++] = '/';
+			}
+			memcpy(pathbuf + plen, tarhead->filename, flen);
+			pathbuf[plen + flen] = '\0';
 			path = pathbuf;
 		}
+		use_longlink = has_longlink;
+		has_longlink = 0;
 		if (stats)
 		{
 			stats_entry(stats, path, type == '5');
@@ -3051,11 +3058,10 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					break;
 				case '2':
 				{
-					size_t linksize = has_longlink ? strlen(longlink) :
+					size_t linksize = use_longlink ? strlen(longlink) :
 						strnlen(tarhead->linkedname, sizeof(tarhead->linkedname));
 					if(linksize >= 4 * (EXT2_TIND_BLOCK+1))
 						stats->nblocks += calc_file_alloc_blocks(linksize);
-					has_longlink = 0;
 					stats->ninodes++;
 					break;
 				}
@@ -3128,21 +3134,23 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					fseek(fh, padding, SEEK_CUR);
 					break;
 				case '1':
-					if(!(hlnod = find_path(fs, this_nod, tarhead->linkedname)))
+				{
+					const char *target = use_longlink ? longlink : tarhead->linkedname;
+					if(!(hlnod = find_path(fs, this_nod, target)))
 					{
-						error_msg("tarball entry %s skipped: can't find hardlink destination '%s' to create '%s''", path, dir, name);
+						error_msg("tarball entry %s skipped: can't find hardlink destination '%s' to create '%s''", path, target, name);
 						fseek(fh, filesize + padding, SEEK_CUR);
 						continue;
 					}
 					add2dir(fs, nod, hlnod, name);
 					fseek(fh, filesize + padding, SEEK_CUR);
 					break;
+				}
 				case '2':
-					if(has_longlink)
+					if(use_longlink)
 						mklink_fs(fs, nod, name, strlen(longlink), (uint8*)longlink, uid, gid, ctime, mtime);
 					else
 						mklink_fs(fs, nod, name, strnlen(tarhead->linkedname, sizeof(tarhead->linkedname)), (uint8*)tarhead->linkedname, uid, gid, ctime, mtime);
-					has_longlink = 0;
 					fseek(fh, filesize + padding, SEEK_CUR);
 					break;
 				case '6':
