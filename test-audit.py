@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import tarfile
+import shutil
 
 
 EXE = str(Path("genext2fs").resolve())
@@ -158,8 +159,29 @@ def device_read_error():
              "out.img", ok=False)
 
 
+def revision_upgrade():
+    if not shutil.which("mke2fs"):
+        print("SKIP revision reference (mke2fs not found)")
+        return
+    options = ["-q", "-t", "ext2", "-I", "128", "-F", "-b", "1024", "-N", "32"]
+    result = subprocess.run(["mke2fs", *options, "-E", "revision=0", "reference.img", "128"],
+                            capture_output=True, timeout=60)
+    if result.returncode:
+        run("mke2fs", *options, "-r", "0", "reference.img", "128")
+    for options in (["-F"], ["-L", "audit-label"], ["-F", "-L", "audit-label"]):
+        generate("-x", "reference.img", *options, "out.img")
+        data = Path("out.img").read_bytes()
+        assert struct.unpack_from("<I", data, 1024 + 76)[0] == 1
+        assert struct.unpack_from("<I", data, 1024 + 84)[0] == 11
+        assert struct.unpack_from("<H", data, 1024 + 88)[0] == 128
+        if "-L" in options:
+            assert data[1024 + 120:1024 + 131] == b"audit-label"
+        check("out.img")
+
+
 if __name__ == "__main__":
-    for test in (sparse_walk, geometry, tar_pipe, corrupt_groups, device_read_error):
+    for test in (sparse_walk, geometry, tar_pipe, corrupt_groups, device_read_error,
+                 revision_upgrade):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:

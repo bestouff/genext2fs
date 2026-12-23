@@ -2251,7 +2251,7 @@ mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, cons
 }
 
 static void
-fs_upgrade_rev1_largefile(filesystem *fs)
+fs_upgrade_rev1(filesystem *fs)
 {
 	fs->sb->s_rev_level = 1;
 	fs->sb->s_first_ino = EXT2_GOOD_OLD_FIRST_INO;
@@ -2593,7 +2593,7 @@ mkfile_fs(filesystem *fs, uint32 parent_nod, const char *name, uint32 mode, file
 
 	if (actual_size > 0x7fffffff) {
 		if (fs->sb->s_rev_level < 1)
-			fs_upgrade_rev1_largefile(fs);
+			fs_upgrade_rev1(fs);
 		fs->sb->s_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
 	}
 	node->i_dir_acl = actual_size >> 32;
@@ -5349,8 +5349,10 @@ main(int argc, char **argv)
 			     fs_timestamp, creator_os, bigendian, fsout, resize_blocks);
 		if(journal_blocks)
 			create_journal(fs, journal_blocks, fs_timestamp);
-		fs_upgrade_rev1_largefile(fs);
+		fs_upgrade_rev1(fs);
 	}
+	if(filetype || volumelabel != NULL)
+		fs_upgrade_rev1(fs);
 	if(filetype)
 		enable_filetype(fs);
 	if (volumelabel != NULL)
