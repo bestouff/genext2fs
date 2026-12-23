@@ -18,6 +18,10 @@ EXE = str(Path("genext2fs").resolve())
 def run(*args, input=None, ok=True):
     result = subprocess.run(args, input=input, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=60)
+    for diagnostic in (b"ERROR: AddressSanitizer", b"runtime error:",
+                       b"UndefinedBehaviorSanitizer", b"ERROR: LeakSanitizer"):
+        if diagnostic in result.stderr:
+            raise AssertionError((args, result.stderr.decode()))
     if ok and result.returncode != 0:
         raise AssertionError((args, result.returncode, result.stderr.decode()))
     if not ok and result.returncode != 1:

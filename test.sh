@@ -143,7 +143,8 @@ if [ -x ./test-internals ]; then
 			echo "invalid internal fixture was accepted: $fixture"
 			exit 1
 		else
-			[ "$?" -eq 1 ]
+			rc=$?
+			[ "$rc" -eq 1 ] || exit 1
 		fi
 	done
 else

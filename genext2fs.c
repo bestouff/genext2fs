@@ -2660,7 +2660,8 @@ get_mode(struct stat *st)
 	return mode;
 }
 
-#define OCTAL_READ(field) tar_numeric_field_read((unsigned char*)field, sizeof field)
+#if !defined(HAVE_LIBARCHIVE) || defined(GENEXT2FS_INTERNAL_TEST)
+#define OCTAL_READ(field) tar_numeric_field_read((const unsigned char*)field, sizeof field)
 
 static long long
 tar_numeric_field_read(const unsigned char *field, size_t size)
@@ -2693,6 +2694,7 @@ tar_numeric_field_read(const unsigned char *field, size_t size)
 			error_msg_and_die("invalid tar numeric field");
 	return res;
 }
+#endif
 
 static uint32
 checked_tar_number(long long value, uint32 maximum, const char *field)
@@ -2743,7 +2745,7 @@ calc_file_alloc_blocks(unsigned long long size)
 	final_file_blocks = EXT2_IND_BLOCK;
 
 	// Need 1st indirection
-	if(file_blocks <= (long)ADDR_PER_BLOCK)
+	if(file_blocks <= ADDR_PER_BLOCK)
 	{
 		// +1 indirect block
 		final_file_blocks += 1 + file_blocks;
@@ -5095,7 +5097,7 @@ main(int argc, char **argv)
 				break;
 			}
 			case 'i':
-				bytes_per_inode = parse_scaled_number(optarg, ULLONG_MAX);
+				bytes_per_inode = parse_scaled_number(optarg, (double)LLONG_MAX);
 				break;
 			case 'N':
 				nbinodes = parse_scaled_int(optarg);
@@ -5192,7 +5194,7 @@ main(int argc, char **argv)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");
 	if(creator_os < 0)
 		error_msg_and_die("Creator OS unknown.");
-	if(bytes_per_inode != -1 && !(bytes_per_inode > sizeof(inode) && bytes_per_inode <= LLONG_MAX))
+	if(bytes_per_inode != -1 && !(bytes_per_inode > sizeof(inode) && bytes_per_inode <= (double)LLONG_MAX))
 		error_msg_and_die("bytes per inode must be finite and greater than %lu", (unsigned long)sizeof(inode));
 	if(nbblocks > INT_MAX)
 		error_msg_and_die("requested image is too large");
@@ -5314,7 +5316,7 @@ main(int argc, char **argv)
 			nbblocks = first_block + data_blocks;
 			for(iter = 0; iter < 128; iter++)
 			{
-				unsigned long prev_nbblocks = nbblocks;
+				long long prev_nbblocks = nbblocks;
 				if(nbblocks > INT_MAX)
 					error_msg_and_die("requested image is too large");
 				nbinodes = inodes_for_ratio(nbblocks, bytes_per_inode, nbinodes);

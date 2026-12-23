@@ -1,9 +1,11 @@
 /* Focused tests for code paths that cannot be selected through the host CLI. */
+#undef NDEBUG /* Assertions include fixture setup and must run in release builds. */
 #define _FILE_OFFSET_BITS 64
 #include <config.h>
 #include <unistd.h>
 static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity);
 #define readlink fixture_readlink
+#define GENEXT2FS_INTERNAL_TEST 1
 #define main genext2fs_main
 #include "genext2fs.c"
 #undef main
@@ -210,7 +212,7 @@ main(int argc, char **argv)
 		unsigned long long pointers = ADDR_PER_BLOCK;
 		unsigned long long max_data = 12 + pointers + pointers * pointers + pointers * pointers * pointers;
 		long metadata = 3 + 2 * pointers + pointers * pointers;
-		assert(calc_file_alloc_blocks(max_data * BLOCKSIZE) == max_data + metadata);
+		assert(calc_file_alloc_blocks(max_data * BLOCKSIZE) == (long)(max_data + metadata));
 		assert(calc_file_alloc_blocks(max_data * BLOCKSIZE + 1) == -1);
 		assert(calc_file_alloc_blocks(ULLONG_MAX) == -1);
 		assert(calc_file_alloc_blocks(0xffffffffULL) == calc_file_alloc_blocks(0x100000000ULL));
