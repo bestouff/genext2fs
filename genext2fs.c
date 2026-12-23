@@ -487,7 +487,10 @@ getdelim(char **lineptr, size_t *n, int delim, FILE *stream)
 
 		m += j;
 		if (feof(stream)) {
-			if (m) return m;
+			if (m) {
+				(*lineptr)[m] = '\0';
+				return m;
+			}
 			if (!i) return -1;
 		}
 
