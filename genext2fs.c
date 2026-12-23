@@ -2244,7 +2244,10 @@ find_path(filesystem *fs, uint32 nod, const char * name)
 		if(!(nod = find_dir(fs, nod, n)))
 			break;
 		if(p)
+		{
 			n = p + 1;
+			while(*n == '/') n++;	/* collapse repeated slashes */
+		}
 		else
 			break;
 	}
@@ -2361,7 +2364,10 @@ mkdirp_fs(filesystem *fs, uint32 root_nod, const char *path, uint32 fs_timestamp
 					 0, 0, fs_timestamp, fs_timestamp);
 		nod = child;
 		if(p)
+		{
 			n = p + 1;
+			while(*n == '/') n++;	/* collapse repeated slashes */
+		}
 		else
 			break;
 	}
