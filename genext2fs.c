@@ -3881,6 +3881,76 @@ create_resize_inode(filesystem *fs, uint32 timestamp)
 	fs->sb->s_feature_compat |= EXT2_FEATURE_COMPAT_RESIZE_INODE;
 }
 
+struct fs_geometry {
+	uint32 groups, blocks_per_group, inodes_per_group;
+	uint32 gdt_blocks, inode_table_blocks, free_blocks;
+};
+
+/* Test a group size without allocating or writing an image. All intermediate
+ * arithmetic is wide; narrowing happens only after the bitmap bounds checks. */
+static int
+try_geometry(uint32 blocks, uint32 inodes, uint32 bpg, uint32 reserved_gdt,
+	     struct fs_geometry *geometry)
+{
+	unsigned long long first = BLOCKSIZE == 1024;
+	unsigned long long groups = (blocks - first + bpg - 1) / bpg;
+	unsigned long long ipg = (inodes + groups - 1) / groups;
+	unsigned long long gdt, table, overhead, last;
+	uint32 group;
+
+	ipg = (ipg + INODES_PER_BLOCK - 1) / INODES_PER_BLOCK * INODES_PER_BLOCK;
+	if(ipg < 16) ipg = 16;
+	if(ipg > 8 * BLOCKSIZE || ipg * groups > UINT32_MAX)
+		return 0;
+	gdt = (groups * sizeof(groupdescriptor) + BLOCKSIZE - 1) / BLOCKSIZE;
+	table = ipg / INODES_PER_BLOCK;
+	overhead = 2 + table + 1 + gdt + reserved_gdt;
+	if(overhead > bpg)
+		return 0;
+	last = blocks - first - (groups - 1) * bpg;
+	if(last < 2 + table + (group_has_super(groups - 1) ? 1 + gdt + reserved_gdt : 0))
+		return 0;
+	overhead = first + groups * (2 + table);
+	for(group = 0; group < groups; group++)
+		if(group_has_super(group)) overhead += 1 + gdt + reserved_gdt;
+	if(overhead >= blocks)
+		return 0;
+	geometry->groups = groups;
+	geometry->blocks_per_group = bpg;
+	geometry->inodes_per_group = ipg;
+	geometry->gdt_blocks = gdt;
+	geometry->inode_table_blocks = table;
+	geometry->free_blocks = blocks - overhead;
+	return 1;
+}
+
+static struct fs_geometry
+calculate_geometry(uint32 blocks, uint32 inodes, uint32 reserved_gdt)
+{
+	struct fs_geometry geometry;
+	unsigned long long usable = blocks - (BLOCKSIZE == 1024);
+	unsigned long long groups = (usable + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
+	unsigned long long inode_groups = ((unsigned long long)inodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
+	uint32 preferred, distance, capacity = 8 * BLOCKSIZE;
+
+	if(groups < inode_groups) groups = inode_groups;
+	preferred = ((usable + groups - 1) / groups + 7) / 8 * 8;
+	/* Keep established layouts when they fit. Nearby sizes can avoid a short
+	 * last group; recompute every dependent value for each candidate. */
+	if(try_geometry(blocks, inodes, preferred, reserved_gdt, &geometry))
+		return geometry;
+	for(distance = 8; distance < capacity; distance += 8) {
+		if(preferred + distance <= capacity &&
+		   try_geometry(blocks, inodes, preferred + distance, reserved_gdt, &geometry))
+			return geometry;
+		if(distance < preferred &&
+		   try_geometry(blocks, inodes, preferred - distance, reserved_gdt, &geometry))
+			return geometry;
+	}
+	error_msg_and_die("too much metadata: use fewer inodes or more blocks");
+	return geometry; /* error_msg_and_die does not return. */
+}
+
 // initialize an empty filesystem
 static filesystem *
 init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
@@ -3891,7 +3961,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	dirwalker dw;
 	uint32 nod, first_block;
 	uint32 nbgroups,nbinodes_per_group,free_blocks,
-		nbblocks_per_group,min_nbgroups;
+		nbblocks_per_group;
 	uint32 gdsz,itblsz;
 	uint32 j;
 	uint8 *bbm,*ibm;
@@ -3901,6 +3971,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	groupdescriptor *gd;
 	gd_info *gi;
 	inode_pos ipos;
+	struct fs_geometry geometry;
 	
 	if(nbresrvd < 0)
 		error_msg_and_die("reserved blocks value is invalid. Note: options have changed, see --help or the man page.");
@@ -3909,69 +3980,18 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	if(nbblocks < 8)
 		error_msg_and_die("too few blocks. Note: options have changed, see --help or the man page.");
 
-	/* nbinodes is the total number of inodes in the system.
-	 * a block group can have no more than 8192 inodes.
-	 */
-	min_nbgroups = (nbinodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
-
 	/* On filesystems with 1k block size, the bootloader area uses a full
 	 * block. For 2048 and up, the superblock can be fitted into block 0.
 	 */
 	first_block = (BLOCKSIZE == 1024);
 
-	/* nbblocks is the total number of blocks in the filesystem.
-	 * a block group can have no more than 8192 blocks.
-	 */
-	nbgroups = (nbblocks - first_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
-	if(nbgroups < min_nbgroups) nbgroups = min_nbgroups;
-	nbblocks_per_group = rndup((nbblocks - first_block + nbgroups - 1)/nbgroups, 8);
-	nbinodes_per_group = rndup((nbinodes + nbgroups - 1)/nbgroups,
-						(BLOCKSIZE/sizeof(inode)));
-	if (nbinodes_per_group < 16)
-		nbinodes_per_group = 16; //minimum number b'cos the first 10 are reserved
-
-	gdsz = rndup(nbgroups*sizeof(groupdescriptor),BLOCKSIZE)/BLOCKSIZE;
-	itblsz = nbinodes_per_group * sizeof(inode)/BLOCKSIZE;
-
-	/* Every group must hold its inode table, the block and inode
-	 * bitmaps, and (for superblock groups) the superblock and group
-	 * descriptor copies. Raise the per-group size to cover that, then
-	 * pad the block count to whole groups so the final group is never
-	 * too short for its metadata. */
-	{
-		uint32 min_bpg = 2 + itblsz + 1 + gdsz + resize_blocks;
-		uint32 last_blocks, last_overhead;
-		if(nbblocks_per_group < min_bpg)
-			nbblocks_per_group = rndup(min_bpg, 8);
-		last_blocks = (nbblocks - first_block) % nbblocks_per_group;
-		if(!last_blocks)
-			last_blocks = nbblocks_per_group;
-		last_overhead = 2 + itblsz +
-			(group_has_super(nbgroups - 1) ? 1 + gdsz + resize_blocks : 0);
-		if(last_blocks < last_overhead) {
-			uint32 padded = first_block + nbgroups * nbblocks_per_group;
-			if(padded > INT_MAX)
-				error_msg_and_die("filesystem too large");
-			nbblocks = (int)padded;
-		}
-	}
-
-	/* With sparse_super, only certain groups have sb+gdt backups.
-	 * Compute total overhead by summing per-group overhead.
-	 */
-	{
-		uint32 total_overhead = 0;
-		for(i = 0; i < nbgroups; i++)
-		{
-			uint32 grp_overhead = 2 /*bbm,ibm*/ + itblsz;
-			if(group_has_super(i))
-				grp_overhead += 1 /*sb*/ + gdsz + resize_blocks;
-			total_overhead += grp_overhead;
-		}
-		if(total_overhead + first_block >= (uint32)nbblocks)
-			error_msg_and_die("too much metadata: use fewer inodes or more blocks");
-		free_blocks = nbblocks - total_overhead - first_block;
-	}
+	geometry = calculate_geometry(nbblocks, nbinodes, resize_blocks);
+	nbgroups = geometry.groups;
+	nbblocks_per_group = geometry.blocks_per_group;
+	nbinodes_per_group = geometry.inodes_per_group;
+	gdsz = geometry.gdt_blocks;
+	itblsz = geometry.inode_table_blocks;
+	free_blocks = geometry.free_blocks;
 
 	fs = alloc_fs(swapit, fname, nbblocks, NULL);
 	fs->sb = calloc(1, SUPERBLOCK_SIZE);
@@ -5170,7 +5190,8 @@ main(int argc, char **argv)
 					uint32 inode_groups = (required_inodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
 					if(nbgroups < inode_groups) nbgroups = inode_groups;
 				}
-				nbinodes_per_group = rndup((nbinodes + nbgroups - 1) / nbgroups,
+				if(!nbgroups) nbgroups = 1;
+				nbinodes_per_group = rndup(((unsigned long long)nbinodes + nbgroups - 1) / nbgroups,
 							   (BLOCKSIZE / sizeof(inode)));
 				if(nbinodes_per_group < 16)
 					nbinodes_per_group = 16;
@@ -5178,7 +5199,8 @@ main(int argc, char **argv)
 				itblsz = nbinodes_per_group * sizeof(inode) / BLOCKSIZE;
 
 				{
-					uint32 total_overhead = 0;
+					unsigned long long total_overhead = 0, required;
+					unsigned long long bpg, minimum_bpg, last;
 					uint32 g;
 					for(g = 0; g < nbgroups; g++)
 					{
@@ -5186,7 +5208,18 @@ main(int argc, char **argv)
 						if(group_has_super(g))
 							total_overhead += 1 /*sb*/ + gdsz + resize_blocks;
 					}
-					nbblocks = first_block + data_blocks + total_overhead;
+					required = first_block + data_blocks + total_overhead;
+					minimum_bpg = 2ULL + itblsz + 1 + gdsz + resize_blocks;
+					bpg = (required - first_block + nbgroups - 1) / nbgroups;
+					if(bpg < minimum_bpg) bpg = minimum_bpg;
+					bpg = (bpg + 7) / 8 * 8;
+					last = required - first_block - (nbgroups - 1ULL) * bpg;
+					if(required < first_block + (nbgroups - 1ULL) * bpg ||
+					   last < 2ULL + itblsz + (group_has_super(nbgroups - 1) ? 1 + gdsz + resize_blocks : 0))
+						required = first_block + nbgroups * bpg;
+					if(required > INT_MAX)
+						error_msg_and_die("requested image is too large");
+					nbblocks = required;
 				}
 				if(nbblocks < 8) nbblocks = 8;
 				if(journal_blocks && nbblocks < 2 * journal_blocks)
@@ -5202,11 +5235,8 @@ main(int argc, char **argv)
 		else
 		{
 			/* User specified block count — check it's sufficient */
-			uint32 first_block = (BLOCKSIZE == 1024);
-			uint32 nbgroups, gdsz, itblsz;
-			uint32 nbinodes_per_group;
+			struct fs_geometry geometry;
 			unsigned long data_blocks = stats.nblocks;
-			unsigned long minimum_blocks;
 			nbinodes = inodes_for_ratio(nbblocks, bytes_per_inode, nbinodes);
 
 			/* lost+found */
@@ -5217,32 +5247,9 @@ main(int argc, char **argv)
 
 			data_blocks += (unsigned long)(data_blocks * reserved_frac);
 
-			nbgroups = (nbblocks - first_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
-			{
-				unsigned long required_inodes = nbinodes;
-				uint32 inode_groups = (required_inodes + INODES_PER_GROUP - 1) / INODES_PER_GROUP;
-				if(nbgroups < inode_groups) nbgroups = inode_groups;
-			}
-			nbinodes_per_group = rndup((nbinodes + nbgroups - 1) / nbgroups,
-						   (BLOCKSIZE / sizeof(inode)));
-			if(nbinodes_per_group < 16)
-				nbinodes_per_group = 16;
-			gdsz = rndup(nbgroups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
-			itblsz = nbinodes_per_group * sizeof(inode) / BLOCKSIZE;
-
-			{
-				uint32 total_overhead = 0;
-				uint32 g;
-				for(g = 0; g < nbgroups; g++)
-				{
-					total_overhead += 2 /*bbm,ibm*/ + itblsz;
-					if(group_has_super(g))
-						total_overhead += 1 /*sb*/ + gdsz + resize_blocks;
-				}
-				minimum_blocks = first_block + data_blocks + total_overhead;
-			}
-			if(minimum_blocks > (unsigned long)nbblocks)
-				error_msg_and_die("number of blocks too low. Need at least %lu.", minimum_blocks);
+			geometry = calculate_geometry(nbblocks, nbinodes, resize_blocks);
+			if(data_blocks > geometry.free_blocks)
+				error_msg_and_die("number of blocks too low for file data and metadata");
 		}
 
 		nbresrvd = nbblocks * reserved_frac;

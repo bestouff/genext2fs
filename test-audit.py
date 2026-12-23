@@ -79,8 +79,31 @@ def sparse_walk():
     generate("-x", "base.img", "-g", "file", "bad.img", ok=False)
 
 
+def geometry():
+    # These requests cannot hold their inode tables and reserved GDT blocks.
+    # Previously they failed internally or silently grew past the requested size.
+    for blocks, inodes in [(18000, 131072), (12000, 81921)]:
+        generate("-b", blocks, "-N", inodes, "-R", 256, "-m", 0,
+                 "-f", "bad.img", ok=False)
+    generate("-b", 2147483520, "-N", 2147483520, "-m", 0,
+             "bad.img", ok=False)
+    for blocksize in (1024, 2048, 4096):
+        for blocks in (200, 8193, 12000, 18000):
+            for inodes, reserved in ((32, 0), (256, 8), (4096, 0)):
+                if blocks == 200 and inodes == 4096:
+                    continue
+                resize = ["-R", reserved] if reserved else []
+                generate("-B", blocksize, "-b", blocks, "-N", inodes,
+                         *resize, "-m", 0, "-f", "matrix.img")
+                with open("matrix.img", "rb") as image:
+                    image.seek(1024 + 4)
+                    assert struct.unpack("<I", image.read(4))[0] == blocks
+                assert Path("matrix.img").stat().st_size == blocks * blocksize
+                check("matrix.img")
+
+
 if __name__ == "__main__":
-    for test in (sparse_walk,):
+    for test in (sparse_walk, geometry):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:
