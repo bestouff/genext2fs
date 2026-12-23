@@ -353,6 +353,23 @@ grep -q 'too many -g options' "$test_dir/log"
 echo "  option count limits: PASS"
 gen_cleanup
 
+# Missing -d/-D/-a inputs must fail cleanly instead of using uninitialized stat data.
+echo "Testing missing input paths"
+gen_setup
+for opt in -d -D -a; do
+	if ./genext2fs -B 1024 -b 100 -m 0 -f $opt "$test_dir/missing" "$test_img" > "$test_dir/log" 2>&1; then
+		echo "  missing $opt input: FAIL (unexpected success)"
+		exit 1
+	fi
+	if ! grep -q "$test_dir/missing" "$test_dir/log"; then
+		cat "$test_dir/log"
+		echo "  missing $opt input: FAIL (wrong diagnostic)"
+		exit 1
+	fi
+done
+echo "  missing input paths: PASS"
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null

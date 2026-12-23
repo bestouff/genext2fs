@@ -4773,7 +4773,9 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 			stats_base = stats_path("/", pdest ? pdest : "/");
 			stats->path = stats_base;
 		}
-		stat(fslayers[i].path, &st);
+		if (strcmp(fslayers[i].path, "-") != 0 &&
+		    stat(fslayers[i].path, &st) < 0)
+			perror_msg_and_die(fslayers[i].path);
 		switch(fslayers[i].type)
 		{
 			case FSLAYER_TABLE:
