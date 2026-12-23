@@ -385,6 +385,20 @@ fi
 echo "  default -x timestamp: PASS"
 gen_cleanup
 
+# A device table count smaller than start used to underflow stats->ninodes.
+echo "Testing device table start greater than count"
+gen_setup
+printf '/dev/z c 600 0 0 1 0 5 1 2\n' > "$test_dir/devices"
+./genext2fs -B 1024 -m 0 -f -D "$test_dir/devices" "$test_img" > "$test_dir/log" 2>&1
+if grep -q 'too few inodes' "$test_dir/log"; then
+	cat "$test_dir/log"
+	echo "  device table start > count: FAIL"
+	exit 1
+fi
+e2fsck -fn "$test_img"
+echo "  device table start > count: PASS"
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null

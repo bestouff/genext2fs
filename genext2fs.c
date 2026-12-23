@@ -3506,16 +3506,18 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 		}
 		if(stats) {
 			if(count > 0) {
-				unsigned long i;
-				size_t size = strlen(path) + 32;
-				char *numbered = malloc(size);
-				if(!numbered) error_msg_and_die("out of memory counting devices");
-				for(i = start; i < count; i++) {
-					SNPRINTF(numbered, size, "%s%lu", path, i);
-					stats_entry(stats, numbered, type == 'd');
+				if(count > start) {
+					unsigned long i;
+					size_t size = strlen(path) + 32;
+					char *numbered = malloc(size);
+					if(!numbered) error_msg_and_die("out of memory counting devices");
+					for(i = start; i < count; i++) {
+						SNPRINTF(numbered, size, "%s%lu", path, i);
+						stats_entry(stats, numbered, type == 'd');
+					}
+					free(numbered);
+					stats->ninodes += count - start;
 				}
-				free(numbered);
-				stats->ninodes += count - start;
 			} else {
 				stats_entry(stats, path, type == 'd');
 				stats->ninodes++;
