@@ -1374,6 +1374,20 @@ typedef struct
 	int need_flush;
 } dirwalker;
 
+// Check that the current directory entry fits in the block, has a valid
+// record length and name length, so a corrupt -x image cannot make a walker
+// read past the block or loop forever on d_rec_len == 0.
+static inline void
+check_dir_entry(const dirwalker *dw)
+{
+	uint32 off = (uint32)(dw->last_d - dw->b);
+	if (dw->d.d_rec_len < sizeof(directory) ||
+	    (dw->d.d_rec_len & 3) != 0 ||
+	    dw->d.d_rec_len > BLOCKSIZE - off ||
+	    dw->d.d_name_len > dw->d.d_rec_len - sizeof(directory))
+		error_msg_and_die("corrupt directory entry in block %u", dw->nod);
+}
+
 // Start a directory walk on the given inode.  You must pass in a
 // dirwalker structure, then use that dirwalker for future operations.
 // Call put_dir when you are done walking the directory.
@@ -1390,6 +1404,7 @@ get_dir(filesystem *fs, uint32 nod, dirwalker *dw)
 	memcpy(&dw->d, dw->last_d, sizeof(directory));
 	if (fs->swapit)
 		swap_dir(&dw->d);
+	check_dir_entry(dw);
 	return &dw->d;
 }
 
@@ -1397,7 +1412,10 @@ get_dir(filesystem *fs, uint32 nod, dirwalker *dw)
 static inline directory *
 next_dir(dirwalker *dw)
 {
-	uint8 *next_d = dw->last_d + dw->d.d_rec_len;
+	uint8 *next_d;
+
+	check_dir_entry(dw);
+	next_d = dw->last_d + dw->d.d_rec_len;
 
 	if (dw->need_flush) {
 		if (dw->fs->swapit)
@@ -1405,7 +1423,7 @@ next_dir(dirwalker *dw)
 		memcpy(dw->last_d, &dw->d, sizeof(directory));
 	}
 
-	if (next_d - dw->b >= BLOCKSIZE) {
+	if (next_d - dw->b > BLOCKSIZE - sizeof(directory)) {
 		// no more directories in block b
 		dw->need_flush = 0;
 		return NULL;

@@ -250,6 +250,41 @@ else
 fi
 gen_cleanup
 
+# A corrupt d_rec_len in a starting image must not cause an out-of-bounds
+# read or an infinite loop while walking the directory.
+echo "Testing corrupt directory record length in a starting image"
+gen_setup
+./genext2fs -B 1024 -m 0 -N 32 -b 60 -f "$test_dir/start.img"
+rootblk=$(debugfs -R "stat /" "$test_dir/start.img" 2>/dev/null | sed -n 's/^ *(0):\([0-9]*\).*/\1/p')
+off=$((rootblk * 1024 + 4))
+cp "$test_dir/start.img" "$test_dir/bad0.img"
+cp "$test_dir/start.img" "$test_dir/bad1020.img"
+printf '\000\000' | dd of="$test_dir/bad0.img" bs=1 seek="$off" conv=notrunc 2>/dev/null
+printf '\374\003' | dd of="$test_dir/bad1020.img" bs=1 seek="$off" conv=notrunc 2>/dev/null
+mkdir "$test_dir/add"
+echo hi > "$test_dir/add/f"
+if command -v timeout >/dev/null 2>&1; then
+	if timeout 10 ./genext2fs -x "$test_dir/bad0.img" -d "$test_dir/add" "$test_dir/out.img" > "$test_dir/log" 2>&1; then
+		echo "  zero d_rec_len: FAIL (unexpected success)"
+		exit 1
+	fi
+	if ! grep -q 'corrupt directory entry' "$test_dir/log"; then
+		cat "$test_dir/log"
+		echo "  zero d_rec_len: FAIL (wrong diagnostic)"
+		exit 1
+	fi
+	timeout 10 ./genext2fs -x "$test_dir/bad1020.img" -d "$test_dir/add" "$test_dir/out.img" > "$test_dir/log" 2>&1 || true
+	if grep -q 'AddressSanitizer\|Erreur de segmentation\|Segmentation fault' "$test_dir/log"; then
+		cat "$test_dir/log"
+		echo "  oversized d_rec_len: FAIL"
+		exit 1
+	fi
+	echo "  corrupt d_rec_len: PASS"
+else
+	echo "  corrupt d_rec_len: SKIP (timeout not found)"
+fi
+gen_cleanup
+
 echo "Testing extra free blocks with automatic sizing"
 gen_setup
 dd if=/dev/zero of="$test_dir/content" bs=1024 count=100 2>/dev/null
