@@ -4731,11 +4731,6 @@ finish_fs(filesystem *fs)
 		// restore primary superblock's block_group_nr
 		fs->sb->s_block_group_nr = 0;
 	}
-	else
-	{
-		if(fs->swapit)
-			swap_sb(fs->sb);
-	}
 }
 
 static void

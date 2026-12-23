@@ -32,6 +32,25 @@ test_xattr_swap(void)
 }
 
 static void
+test_finish_swap(void)
+{
+	int sparse;
+	for(sparse = 0; sparse <= 1; sparse++) {
+		filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 1, "-", 0);
+		superblock original, disk;
+		if(!sparse) fs->sb->s_feature_ro_compat = 0;
+		original = *fs->sb;
+		finish_fs(fs);
+		assert(!memcmp(fs->sb, &original, sizeof(original)));
+		assert(!fseeko(fs->f, SUPERBLOCK_OFFSET, SEEK_SET));
+		assert(fread(&disk, sizeof(disk), 1, fs->f) == 1);
+		swap_sb(&disk);
+		assert(!memcmp(&disk, &original, sizeof(disk)));
+		free_fs(fs);
+	}
+}
+
+static void
 bad_xattr(int truncated)
 {
 	block data = get_workblk();
@@ -59,5 +78,6 @@ main(int argc, char **argv)
 	blocksize = 1024;
 	if(argc > 1) bad_xattr(!strcmp(argv[1], "truncated-xattr"));
 	test_xattr_swap();
+	test_finish_swap();
 	return 0;
 }
