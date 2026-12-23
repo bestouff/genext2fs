@@ -2808,6 +2808,32 @@ stats_finish(struct stats *stats)
 	}
 }
 
+#ifndef HAVE_LIBARCHIVE
+/* Select seeking only for regular files, before attempting any seek. A failed
+ * seek on a pipe must never become the starting point for a read fallback. */
+static void
+tar_skip(FILE *fh, unsigned long long bytes, off_t file_size)
+{
+	if(file_size >= 0) {
+		off_t position = ftello(fh);
+		if(position < 0)
+			perror_msg_and_die("tar input position");
+		if(position > file_size || bytes > (unsigned long long)(file_size - position))
+			error_msg_and_die("truncated tar entry");
+		if(fseeko(fh, (off_t)bytes, SEEK_CUR))
+			perror_msg_and_die("skipping tar entry");
+	} else {
+		char discard[8192];
+		while(bytes) {
+			size_t amount = MIN(bytes, sizeof(discard));
+			if(fread(discard, 1, amount, fh) != amount)
+				error_msg_and_die("cannot read skipped tar entry");
+			bytes -= amount;
+		}
+	}
+}
+#endif
+
 static void
 add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
 {
@@ -2827,8 +2853,13 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 	int has_longlink = 0, use_longlink;
 	char *longlink = NULL;
 	size_t longlink_size = 0;
+	struct stat input_stat;
+	off_t input_size;
 
 	size_t readbytes;
+	if(fstat(fileno(fh), &input_stat))
+		perror_msg_and_die("tar input status");
+	input_size = S_ISREG(input_stat.st_mode) ? input_stat.st_size : -1;
 	while(1)
 	{
 		if (path2) {
@@ -2944,13 +2975,13 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 				default:
 					break;
 			}
-			fseek(fh, filesize + padding, SEEK_CUR);
+			tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 		} else {
 			if (fs && strcmp(path, "/") == 0) {
 				// if the entry modifies the root node, don't call
 				// basename and dirname but chmod the root node
 				// directly
-				fseek(fh, filesize + padding, SEEK_CUR);
+				tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 				if (type != '5') {
 					error_msg("tarball entry \"%s\" skipped: root node must be a directory", path);
 					continue;
@@ -2965,7 +2996,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			if((!strcmp(name, ".")) || (!strcmp(name, "..")))
 			{
 				error_msg("tarball entry %s skipped", path);
-				fseek(fh, filesize + padding, SEEK_CUR);
+				tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 				continue;
 			}
 			if(fs)
@@ -2973,7 +3004,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 				if(!(nod = find_path(fs, this_nod, dir)))
 				{
 					error_msg("tarball entry %s skipped: can't find directory '%s' to create '%s''", path, dir, name);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					continue;
 				}
 			}
@@ -2985,7 +3016,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			if(fs && type != '5' && find_dir(fs, nod, name))
 			{
 				error_msg("tarball entry %s skipped: duplicate entry", path);
-				fseek(fh, filesize + padding, SEEK_CUR);
+				tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 				continue;
 			}
 			switch (type)
@@ -2995,13 +3026,13 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 						chmod_fs(fs, nod = oldnod, mode, uid, gid);
 					else
 						nod = mkdir_fs(fs, nod, name, mode, uid, gid, ctime, mtime);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					break;
 				case '0':
 				case 0:
 				case '7':
 					nod = mkfile_fs(fs, nod, name, mode, fh_read, fh, filesize, uid, gid, ctime, mtime);
-					fseek(fh, padding, SEEK_CUR);
+					tar_skip(fh, padding, input_size);
 					break;
 				case '1':
 				{
@@ -3018,11 +3049,11 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 					if(!(hlnod = find_path(fs, this_nod, linktarget)))
 					{
 						error_msg("tarball entry %s skipped: can't find hardlink destination '%s' to create '%s''", path, linktarget, name);
-						fseek(fh, filesize + padding, SEEK_CUR);
+						tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 						continue;
 					}
 					add2dir(fs, nod, hlnod, name);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					break;
 				}
 				case '2':
@@ -3030,23 +3061,23 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 						mklink_fs(fs, nod, name, strlen(longlink), (uint8*)longlink, uid, gid, ctime, mtime);
 					else
 						mklink_fs(fs, nod, name, strnlen(tarhead->linkedname, sizeof(tarhead->linkedname)), (uint8*)tarhead->linkedname, uid, gid, ctime, mtime);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					break;
 				case '6':
 					nod = mknod_fs(fs, nod, name, mode|FM_IFIFO, uid, gid, 0, 0, ctime, mtime);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					break;
 				case '3':
 					nod = mknod_fs(fs, nod, name, mode|FM_IFCHR, uid, gid, major, minor, ctime, mtime);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					break;
 				case '4':
 					nod = mknod_fs(fs, nod, name, mode|FM_IFBLK, uid, gid, major, minor, ctime, mtime);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					break;
 				default:
 					error_msg("tarball entry %s skipped: bad type '%c' for entry '%s'", path, type, name);
-					fseek(fh, filesize + padding, SEEK_CUR);
+					tar_skip(fh, (unsigned long long)filesize + padding, input_size);
 					continue;
 			}
 		}

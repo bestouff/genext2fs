@@ -2,10 +2,12 @@
 """Regression fixtures for corrupt and sparse ext2 images and archive input."""
 
 import os
+import io
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import tarfile
 
 
 EXE = str(Path("genext2fs").resolve())
@@ -102,8 +104,25 @@ def geometry():
                 check("matrix.img")
 
 
+def tar_pipe():
+    with tarfile.open("input.tar", "w", format=tarfile.USTAR_FORMAT) as archive:
+        for name, data in [("absent/large", b"x" * 100003),
+                           ("one", b"first"), ("absent/next", b"y" * 8193),
+                           ("two", b"second"), ("three", b"z" * 513)]:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            entry.mode = 0o644
+            archive.addfile(entry, io.BytesIO(data))
+    options = ["-b", 256, "-N", 32, "-m", 0, "-f"]
+    generate(*options, "-a", "input.tar", "regular.img")
+    generate(*options, "-a", "-", "pipe.img", input=Path("input.tar").read_bytes())
+    assert Path("regular.img").read_bytes() == Path("pipe.img").read_bytes()
+    assert debug("pipe.img", "cat /two") == b"second"
+    check("pipe.img")
+
+
 if __name__ == "__main__":
-    for test in (sparse_walk, geometry):
+    for test in (sparse_walk, geometry, tar_pipe):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:
