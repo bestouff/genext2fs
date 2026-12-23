@@ -5019,6 +5019,7 @@ main(int argc, char **argv)
 	int verbose = 0;
 	int holes = 0;
 	int emptyval = 0;
+	int fill_requested = 0;
 	int squash_uids = 0;
 	int squash_perms = 0;
 	int copy_xattrs = 0;
@@ -5141,6 +5142,7 @@ main(int argc, char **argv)
 				break;
 			case 'e':
 				emptyval = atoi(optarg);
+				fill_requested = 1;
 				break;
 			case 'z':
 				holes = 1;
@@ -5438,7 +5440,7 @@ main(int argc, char **argv)
 	
 	populate_fs(fs, layers, nlayers, squash_uids, squash_perms, copy_xattrs, fs_timestamp, NULL);
 
-	if(emptyval) {
+	if(fill_requested) {
 		uint32 b;
 		for(b = 1; b < fs->sb->s_blocks_count; b++) {
 			blk_info *bi;
