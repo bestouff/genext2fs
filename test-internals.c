@@ -89,6 +89,15 @@ main(int argc, char **argv)
 	test_xattr_swap();
 	test_finish_swap();
 	{
+		filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
+		uint32 first = alloc_blk(fs, EXT2_ROOT_INO), i;
+		for(i = 0; i < 16; i++) alloc_blk(fs, EXT2_ROOT_INO);
+		free_blk(fs, first);
+		assert(alloc_blk(fs, EXT2_ROOT_INO) == first);
+		finish_fs(fs);
+		free_fs(fs);
+	}
+	{
 		unsigned long long pointers = ADDR_PER_BLOCK;
 		unsigned long long max_data = 12 + pointers + pointers * pointers + pointers * pointers * pointers;
 		long metadata = 3 + 2 * pointers + pointers * pointers;

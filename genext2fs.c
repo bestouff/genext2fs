@@ -1659,6 +1659,8 @@ free_blk(filesystem *fs, uint32 bk)
 	if(!allocated(bitmap, bk + 1))
 		error_msg_and_die("attempt to free an unallocated block in group %u", grp);
 	deallocate(bitmap, bk + 1);
+	if(fs->blk_alloc_hint[grp] > bk / 8)
+		fs->blk_alloc_hint[grp] = bk / 8;
 	GRP_PUT_GROUP_BBM(bi);
 	gd->bg_free_blocks_count++;
 	put_gd(gi);
