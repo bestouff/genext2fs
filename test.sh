@@ -138,7 +138,7 @@ fi
 if [ -x ./test-internals ]; then
 	echo "Testing forced byte-swap paths"
 	./test-internals
-	for fixture in truncated-xattr long-xattr double-free directory-limit link-limit; do
+	for fixture in truncated-xattr long-xattr double-free directory-limit link-limit tar-overflow tar-mode tar-checksum; do
 		if ./test-internals "$fixture"; then
 			echo "invalid internal fixture was accepted: $fixture"
 			exit 1

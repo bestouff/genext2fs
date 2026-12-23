@@ -2662,28 +2662,44 @@ get_mode(struct stat *st)
 
 #define OCTAL_READ(field) tar_numeric_field_read((unsigned char*)field, sizeof field)
 
-long long tar_numeric_field_read(unsigned char *field, size_t size)
+static long long
+tar_numeric_field_read(const unsigned char *field, size_t size)
 {
 	size_t i;
 	unsigned long long res = 0;
-	// this is the 256-based GNU extension
-	if(*field == 0x80 || *field == 0xff)
-	{
-		if(*field == 0xff)
-			res = -1;
-		for(i = 1; i < size; i++)
-			res = (res << 8) + field[i];
-	} else
-		for(i = 0; i < size; i++)
-		{
-			char c = field[i];
-			if(c == ' ')
-				continue;
-			if(c < '0' || c > '7')
-				break;
-			res = 8 * res + c - '0';
+	if(!size) error_msg_and_die("empty tar numeric field");
+	if(field[0] & 0x80) {
+		int negative = (field[0] & 0x40) != 0;
+		/* Accumulate the complement for negative base-256 numbers. This
+		 * validates sign extension without ever shifting away high bits. */
+		res = (negative ? (unsigned char)~field[0] : field[0]) & 0x7f;
+		for(i = 1; i < size; i++) {
+			unsigned int byte = negative ? (unsigned char)~field[i] : field[i];
+			if(res > ((unsigned long long)LLONG_MAX - byte) / 256)
+				error_msg_and_die("tar numeric field out of range");
+			res = res * 256 + byte;
 		}
+		return negative ? -1 - (long long)res : (long long)res;
+	}
+	for(i = 0; i < size && field[i] == ' '; i++) {}
+	for(; i < size && field[i] >= '0' && field[i] <= '7'; i++) {
+		unsigned int digit = field[i] - '0';
+		if(res > ((unsigned long long)LLONG_MAX - digit) / 8)
+			error_msg_and_die("tar numeric field out of range");
+		res = res * 8 + digit;
+	}
+	for(; i < size; i++)
+		if(field[i] != 0 && field[i] != ' ')
+			error_msg_and_die("invalid tar numeric field");
 	return res;
+}
+
+static uint32
+checked_tar_number(long long value, uint32 maximum, const char *field)
+{
+	if(value < 0 || (unsigned long long)value > maximum)
+		error_msg_and_die("tar %s out of range", field);
+	return value;
 }
 
 int is_zero(char *block, size_t size)
@@ -2897,10 +2913,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 	int i, checksum, signed_checksum, unsigned_checksum;
 	int has_longname = 0;
 	char *longname = NULL;
-	size_t longname_size = 0;
 	int has_longlink = 0, use_longlink;
 	char *longlink = NULL;
-	size_t longlink_size = 0;
 	struct stat input_stat;
 	off_t input_size;
 
@@ -2929,7 +2943,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		if (memcmp(tarhead->ustar, "ustar\00000", 8) && strcmp(tarhead->ustar, "ustar  "))
 			error_msg_and_die("not a tarball");
 		signed_checksum = unsigned_checksum = 0;
-		checksum = OCTAL_READ(tarhead->checksum);
+		checksum = checked_tar_number(OCTAL_READ(tarhead->checksum), INT_MAX, "checksum");
 		memset(tarhead->checksum, ' ', sizeof tarhead->checksum);
 		for(i = 0; i < TAR_BLOCKSIZE; i++)
 		{
@@ -2945,13 +2959,13 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			filesize = (size_t)raw_size;
 			padding = (TAR_BLOCKSIZE - filesize % TAR_BLOCKSIZE) % TAR_BLOCKSIZE;
 		}
-		mtime = OCTAL_READ(tarhead->mtime);
+		mtime = checked_tar_number(OCTAL_READ(tarhead->mtime), UINT32_MAX, "mtime");
 		ctime = fs_timestamp;
-		uid = OCTAL_READ(tarhead->uid);
-		gid = OCTAL_READ(tarhead->gid);
-		mode = OCTAL_READ(tarhead->filemode) & FM_IMASK;
-		major = OCTAL_READ(tarhead->major);
-		minor = OCTAL_READ(tarhead->minor);
+		uid = checked_tar_number(OCTAL_READ(tarhead->uid), UINT32_MAX, "uid");
+		gid = checked_tar_number(OCTAL_READ(tarhead->gid), UINT32_MAX, "gid");
+		mode = checked_tar_number(OCTAL_READ(tarhead->filemode), UINT16_MAX, "mode") & FM_IMASK;
+		major = checked_tar_number(OCTAL_READ(tarhead->major), UINT32_MAX, "major");
+		minor = checked_tar_number(OCTAL_READ(tarhead->minor), UINT32_MAX, "minor");
 		type = tarhead->filetype;
 		if (squash_uids)
 			uid = gid = 0;
@@ -2960,13 +2974,14 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		/* GNU long names and link targets are needed by both passes. */
 		if(type == 'L' || type == 'K') {
 			char **text = type == 'L' ? &longname : &longlink;
-			size_t *capacity = type == 'L' ? &longname_size : &longlink_size;
+			if(filesize == SIZE_MAX)
+				error_msg_and_die("tar name too large");
 			free(*text);
-			*capacity = filesize + padding + BLOCKSIZE;
-			*text = calloc(1, *capacity);
+			*text = calloc(1, filesize + 1);
 			if(!*text) error_msg_and_die("out of memory reading tar name");
-			if(fread(*text, 1, filesize + padding, fh) != filesize + padding)
+			if(fread(*text, 1, filesize, fh) != filesize)
 				error_msg_and_die("truncated tar name");
+			tar_skip(fh, padding, input_size);
 			if(type == 'L') has_longname = 1;
 			else has_longlink = 1;
 			continue;
@@ -3236,8 +3251,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			free(path3);
 			continue;
 		}
-		uid = archive_entry_uid(entry);
-		gid = archive_entry_gid(entry);
+		uid = checked_tar_number(archive_entry_uid(entry), UINT32_MAX, "uid");
+		gid = checked_tar_number(archive_entry_gid(entry), UINT32_MAX, "gid");
 		if (squash_uids)
 			uid = gid = 0;
 		if (squash_perms)

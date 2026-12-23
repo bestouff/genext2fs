@@ -216,9 +216,38 @@ def verbose_output():
     generate("-x", "invalid.img", "-v", "out.img", ok=False)
 
 
+def tar_numeric():
+    def binary(value, width):
+        return (value | (1 << (width * 8 - 1))).to_bytes(width, "big")
+
+    entry = tarfile.TarInfo("file")
+    entry.size = 13
+    original = entry.tobuf(format=tarfile.USTAR_FORMAT)
+    for offset, width, value in [(124, 12, (1 << 72) + 13),
+                                 (108, 8, (1 << 32) + 7),
+                                 (116, 8, (1 << 32) + 9)]:
+        header = bytearray(original)
+        header[offset:offset + width] = binary(value, width)
+        header[148:156] = b" " * 8
+        header[148:156] = f"{sum(header):06o}\0 ".encode()
+        Path("bad.tar").write_bytes(header + b"x" * 13 + bytes(499 + 1024))
+        generate("-b", 64, "-N", 32, "-m", 0, "-f", "-a", "bad.tar",
+                 "out.img", ok=False)
+    # A legitimate base-256 UID at the ext2 limit must retain its high bits.
+    header = bytearray(original)
+    header[108:116] = binary(0xFFFFFFFF, 8)
+    header[148:156] = b" " * 8
+    header[148:156] = f"{sum(header):06o}\0 ".encode()
+    Path("good.tar").write_bytes(header + b"x" * 13 + bytes(499 + 1024))
+    generate("-b", 64, "-N", 32, "-m", 0, "-f", "-a", "good.tar", "out.img")
+    # Older debugfs versions print uid_t through a signed format.
+    assert re.search(rb"User:\s+(4294967295|-1)\b", debug("out.img", "stat /file"))
+    check("out.img")
+
+
 if __name__ == "__main__":
     for test in (sparse_walk, geometry, tar_pipe, corrupt_groups, device_read_error,
-                 revision_upgrade, numeric_options, verbose_output):
+                 revision_upgrade, numeric_options, verbose_output, tar_numeric):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:

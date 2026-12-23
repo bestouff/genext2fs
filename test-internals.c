@@ -127,6 +127,19 @@ main(int argc, char **argv)
 	assert(parse_scaled_int("16777217") == 16777217);
 	assert(parse_scaled_int("2147483647") == INT_MAX);
 	if(argc > 1) {
+		if(!strcmp(argv[1], "tar-overflow")) {
+			const unsigned char field[12] = {0x80, 0, 1};
+			tar_numeric_field_read(field, sizeof(field));
+			abort();
+		}
+		if(!strcmp(argv[1], "tar-mode")) {
+			checked_tar_number(0x10000 + 0644, UINT16_MAX, "mode");
+			abort();
+		}
+		if(!strcmp(argv[1], "tar-checksum")) {
+			checked_tar_number(0x100001234LL, INT_MAX, "checksum");
+			abort();
+		}
 		if(!strcmp(argv[1], "directory-limit")) {
 			assert(next_directory_size(UINT32_MAX - BLOCKSIZE) == UINT32_MAX);
 			next_directory_size(UINT32_MAX - BLOCKSIZE + 1);
@@ -155,6 +168,15 @@ main(int argc, char **argv)
 	test_xattr_swap();
 	test_finish_swap();
 	test_changed_link();
+	{
+		unsigned char positive[12] = {0x80, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+		unsigned char negative[12] = {0xff, 0xff, 0xff, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0};
+		assert(tar_numeric_field_read(positive, sizeof(positive)) == LLONG_MAX);
+		assert(tar_numeric_field_read(negative, sizeof(negative)) == LLONG_MIN);
+		memset(negative, 0xff, sizeof(negative));
+		assert(tar_numeric_field_read(negative, sizeof(negative)) == -1);
+		assert(tar_numeric_field_read((const unsigned char *)" 0000644", 8) == 0644);
+	}
 	{
 		filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);
 		nod_info *ni;
