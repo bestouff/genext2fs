@@ -2600,6 +2600,14 @@ set_xattrs(filesystem *fs, uint32 nod, struct xattr_item *items, int count)
 		name_len = strlen(suffix);
 		val_size = items[i].value_len;
 
+		/* A value must fit inside the xattr block. Rejecting oversized
+		 * values also keeps the EXT2_XATTR_SIZE rounding from wrapping
+		 * uint32 arithmetic and bypassing the bounds check below. */
+		if (val_size > BLOCKSIZE) {
+			error_msg("xattr value too large, skipping %s", items[i].name);
+			continue;
+		}
+
 		// Values grow backward from the end of the block. A value larger
 		// than the remaining space would wrap the unsigned value_offset
 		// and copy out of bounds, so reject it before subtracting.
