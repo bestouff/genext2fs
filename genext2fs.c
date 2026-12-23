@@ -5158,7 +5158,7 @@ main(int argc, char **argv)
 				gopt[gidx++] = optarg;
 				break;
 			case 'e':
-				emptyval = atoi(optarg);
+				emptyval = parse_number(optarg, "--fill-value", 255);
 				fill_requested = 1;
 				break;
 			case 'z':
