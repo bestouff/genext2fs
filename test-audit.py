@@ -179,9 +179,22 @@ def revision_upgrade():
         check("out.img")
 
 
+def numeric_options():
+    for option in ("-b", "-B", "-N", "-i", "-m"):
+        for value in ("", "oops", "1junk", "nan", "inf", "-2", "1e9999"):
+            generate(option, value, "out.img", ok=False)
+    for option in ("-b", "-B", "-N"):
+        for value in ("2147483648", "2Gi", "1.5"):
+            generate(option, value, "out.img", ok=False)
+    generate("-o", "typo", "out.img", ok=False)
+    generate("-b", "1.5Ki", "-N", "32", "-m", "0.5", "-f", "out.img")
+    assert Path("out.img").stat().st_size == 1536 * 1024
+    check("out.img")
+
+
 if __name__ == "__main__":
     for test in (sparse_walk, geometry, tar_pipe, corrupt_groups, device_read_error,
-                 revision_upgrade):
+                 revision_upgrade, numeric_options):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:

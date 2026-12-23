@@ -124,6 +124,8 @@ main(int argc, char **argv)
 {
 	app_name = argv[0];
 	blocksize = 1024;
+	assert(parse_scaled_int("16777217") == 16777217);
+	assert(parse_scaled_int("2147483647") == INT_MAX);
 	if(argc > 1) {
 		if(!strcmp(argv[1], "double-free")) {
 			filesystem *fs = init_fs(64, 32, 0, 0, 0, 0, 0, "-", 0);

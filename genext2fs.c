@@ -488,22 +488,20 @@ getdelim(char **lineptr, size_t *n, int delim, FILE *stream)
 #define getline(a,b,c) getdelim(a,b,'\n',c)
 #endif /* HAVE_GETLINE */
 
-// Convert a numerical string to a float, and multiply the result by an
-// IEC or SI multiplier if provided; supported multipliers are Ki, Mi, Gi, k, M
-// and G.
+static void error_msg_and_die(const char *s, ...);
 
-float
-SI_atof(const char *nptr)
+/* Parse the whole argument and check the scaled range before any conversion
+ * to an integer. Double precision preserves every supported block count. */
+static double
+parse_scaled_number(const char *nptr, double maximum)
 {
-	float f = 0;
-	float m = 1;
+	double f, m = 1;
 	char *suffixptr;
 
-#if HAVE_STRTOF
-	f = strtof(nptr, &suffixptr);
-#else
-	f = (float)strtod(nptr, &suffixptr);
-#endif /* HAVE_STRTOF */
+	errno = 0;
+	f = strtod(nptr, &suffixptr);
+	if(suffixptr == nptr || errno == ERANGE)
+		error_msg_and_die("invalid number: %s", nptr);
 
 	if (*suffixptr) {
 		if (!strcmp(suffixptr, "Ki"))
@@ -518,8 +516,22 @@ SI_atof(const char *nptr)
 			m = 1000 * 1000;
 		else if (!strcmp(suffixptr, "G"))
 			m = 1000 * 1000 * 1000;
+		else
+			error_msg_and_die("invalid numeric suffix: %s", nptr);
 	}
+	/* The ordered comparisons also reject NaN and infinity. */
+	if(!(f >= 0 && f <= maximum / m))
+		error_msg_and_die("number out of range: %s", nptr);
 	return f * m;
+}
+
+static int
+parse_scaled_int(const char *text)
+{
+	double value = parse_scaled_number(text, INT_MAX);
+	if(value != (int)value)
+		error_msg_and_die("expected a whole number: %s", text);
+	return (int)value;
 }
 
 // endianness swap
@@ -838,8 +850,6 @@ swap_block(block b)
 	for(i = 0; i < BLOCKSIZE/4; i++)
 		blk[i] = swab32(blk[i]);
 }
-
-static void error_msg_and_die(const char *s, ...);
 
 static void
 swap_xattr(block b)
@@ -4905,7 +4915,8 @@ lookup_creator_os(const char *name)
         else if (strcasecmp(name, "lites") == 0)
                 return EXT2_OS_LITES;
         else
-                return EXT2_OS_LINUX;
+                error_msg_and_die("unknown creator OS: %s", name);
+        return EXT2_OS_LINUX;
 }
 
 static uint32
@@ -4921,7 +4932,7 @@ parse_number(const char *value, const char *option, uint32 maximum)
 }
 
 static int
-inodes_for_ratio(long long blocks, float bytes_per_inode, int minimum)
+inodes_for_ratio(long long blocks, double bytes_per_inode, int minimum)
 {
 	long double count;
 	if(bytes_per_inode == -1) return minimum;
@@ -4936,8 +4947,8 @@ main(int argc, char **argv)
 	long long nbblocks = -1;
 	int nbinodes = -1;
 	int nbresrvd = -1;
-	float bytes_per_inode = -1;
-	float reserved_frac = -1;
+	double bytes_per_inode = -1;
+	double reserved_frac = -1;
 	uint32 fs_timestamp = 0;
 	int fs_timestamp_set = 0;
 	int creator_os = CREATOR_OS;
@@ -5035,10 +5046,10 @@ main(int argc, char **argv)
 				layers[nlayers++].path = optarg;
 				break;
 			case 'B':
-				blocksize = SI_atof(optarg);
+				blocksize = parse_scaled_int(optarg);
 				break;
 			case 'b':
-				nbblocks = SI_atof(optarg);
+				nbblocks = parse_scaled_int(optarg);
 				break;
 			case 'r':
 			{
@@ -5052,16 +5063,16 @@ main(int argc, char **argv)
 				break;
 			}
 			case 'i':
-				bytes_per_inode = SI_atof(optarg);
+				bytes_per_inode = parse_scaled_number(optarg, ULLONG_MAX);
 				break;
 			case 'N':
-				nbinodes = SI_atof(optarg);
+				nbinodes = parse_scaled_int(optarg);
 				break;
 			case 'L':
 				volumelabel = optarg;
 				break;
 			case 'm':
-				reserved_frac = SI_atof(optarg) / 100;
+				reserved_frac = parse_scaled_number(optarg, 100) / 100;
 				break;
 			case 'o':
 				creator_os = lookup_creator_os(optarg);
