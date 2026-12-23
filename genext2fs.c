@@ -3655,7 +3655,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 						stats->nblocks++;
 #endif
 					if(chdir(dent->d_name) < 0)
-						perror_msg_and_die(dent->d_name);
+						perror_msg_and_die("%s", dent->d_name);
 					stats->path = child_path;
 					add2fs_from_dir(fs, this_nod, squash_uids, squash_perms, copy_xattrs, fs_timestamp, stats);
 					stats->path = parent_path;
@@ -3676,7 +3676,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 				error_msg("ignoring duplicate entry %s", name);
 				if(S_ISDIR(st.st_mode)) {
 					if(chdir(dent->d_name) < 0)
-						perror_msg_and_die(name);
+						perror_msg_and_die("%s", name);
 					add2fs_from_dir(fs, nod, squash_uids, squash_perms, copy_xattrs, fs_timestamp, stats);
 					if (chdir("..") == -1)
 						perror_msg_and_die("..");
@@ -3738,7 +3738,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 				case S_IFDIR:
 					nod = mkdir_fs(fs, this_nod, name, mode, uid, gid, ctime, mtime);
 					if(chdir(dent->d_name) < 0)
-						perror_msg_and_die(name);
+						perror_msg_and_die("%s", name);
 					add2fs_from_dir(fs, nod, squash_uids, squash_perms, copy_xattrs, fs_timestamp, stats);
 					if (chdir("..") == -1)
 						perror_msg_and_die("..");
@@ -4810,7 +4810,7 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 		}
 		if (strcmp(fslayers[i].path, "-") != 0 &&
 		    stat(fslayers[i].path, &st) < 0)
-			perror_msg_and_die(fslayers[i].path);
+			perror_msg_and_die("%s", fslayers[i].path);
 		switch(fslayers[i].type)
 		{
 			case FSLAYER_TABLE:
@@ -4834,7 +4834,7 @@ populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_ui
 				if((pdir = open(".", O_RDONLY)) < 0)
 					perror_msg_and_die(".");
 				if(chdir(fslayers[i].path) < 0)
-					perror_msg_and_die(fslayers[i].path);
+					perror_msg_and_die("%s", fslayers[i].path);
 				add2fs_from_dir(fs, nod, squash_uids, squash_perms, copy_xattrs, fs_timestamp, stats);
 				if(fchdir(pdir) < 0)
 					perror_msg_and_die("fchdir");

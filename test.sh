@@ -370,6 +370,22 @@ done
 echo "  missing input paths: PASS"
 gen_cleanup
 
+# Paths with printf directives must be printed literally, not interpreted
+# as a format string (pointer leak / %n write).
+echo "Testing format string safety of error messages"
+gen_setup
+if ./genext2fs -B 1024 -b 100 -m 0 -f -d "$test_dir/missing/%p-%n" "$test_img" > "$test_dir/log" 2>&1; then
+	echo "  format string path: FAIL (unexpected success)"
+	exit 1
+fi
+if ! grep -qF '%p-%n' "$test_dir/log"; then
+	cat "$test_dir/log"
+	echo "  format string path: FAIL (directives were interpreted)"
+	exit 1
+fi
+echo "  format string path: PASS"
+gen_cleanup
+
 # Without -f/-t, entries added to a starting image used ctime 0xffffffff.
 echo "Testing default timestamp when updating a starting image"
 gen_setup
