@@ -3217,6 +3217,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		if(!(nod = find_path(fs, this_nod, dir)))
 		{
 			error_msg("can't find directory '%s' to create '%s''", dir, name);
+			free(path2);
+			free(path3);
 			continue;
 		}
 		uid = archive_entry_uid(entry);
@@ -3522,8 +3524,10 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 	for (i = 0; i < numdirs; ++i)
 	{
 		struct dirent *dent = dents[i];
-		if((!strcmp(dent->d_name, ".")) || (!strcmp(dent->d_name, "..")))
+		if((!strcmp(dent->d_name, ".")) || (!strcmp(dent->d_name, ".."))) {
+			free(dent);
 			continue;
+		}
 		nod = 0;
 		if(lstat(dent->d_name, &st) < 0) {
 			perror_msg("lstat: %s", dent->d_name);
@@ -3607,6 +3611,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 					if (chdir("..") == -1)
 						perror_msg_and_die("..");
 				}
+				free(dent);
 				continue;
 			}
 			save_nod = 0;
@@ -3615,6 +3620,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 				int32 hdlink = is_hardlink(fs, st.st_ino);
 				if (hdlink >= 0) {
 					add2dir(fs, this_nod, fs->hdlinks.hdl[hdlink].dst_nod, name);
+					free(dent);
 					continue;
 				} else {
 					save_nod = 1;
