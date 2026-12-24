@@ -115,6 +115,18 @@ def future_timestamp():
     check("out.img")
 
 
+def large_image():
+    # Use the largest block size to keep this sparse fixture small on disk.
+    # The backup superblock lies beyond the signed 32-bit byte offset range.
+    generate("-B", 4096, "-b", 786432, "-N", 32, "-m", 0, "-f", "out.img")
+    assert Path("out.img").stat().st_size == 786432 * 4096
+    image = Path("out.img")
+    with image.open("rb") as source:
+        source.seek(8192 * 4096 + 56)
+        assert source.read(2) == b"\x53\xef"
+    check("out.img")
+
+
 def geometry():
     # These requests cannot hold their inode tables and reserved GDT blocks.
     # Previously they failed internally or silently grew past the requested size.
@@ -282,7 +294,7 @@ def tar_numeric():
 
 
 if __name__ == "__main__":
-    for test in (sparse_walk, large_file_import, future_timestamp, geometry, tar_pipe, corrupt_groups, device_read_error,
+    for test in (sparse_walk, large_file_import, future_timestamp, large_image, geometry, tar_pipe, corrupt_groups, device_read_error,
                  revision_upgrade, numeric_options, verbose_output, tar_numeric):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()

@@ -4762,7 +4762,7 @@ finish_fs(filesystem *fs)
 			fs->sb->s_block_group_nr = i;
 			if(fs->swapit)
 				swap_sb(fs->sb);
-			if(fseek(fs->f, sb_offset, SEEK_SET))
+			if(fseeko(fs->f, sb_offset, SEEK_SET))
 				perror_msg_and_die("fseek backup sb");
 			if(fwrite(fs->sb, SUPERBLOCK_SIZE, 1, fs->f) != 1)
 				perror_msg_and_die("write backup superblock");
@@ -4770,7 +4770,7 @@ finish_fs(filesystem *fs)
 				swap_sb(fs->sb);
 
 			// write backup GDT
-			if(fseek(fs->f, sb_offset + BLOCKSIZE, SEEK_SET))
+			if(fseeko(fs->f, sb_offset + BLOCKSIZE, SEEK_SET))
 				perror_msg_and_die("fseek backup gdt");
 			if(fwrite(gdt_buf, BLOCKSIZE, gdsz, fs->f) != gdsz)
 				perror_msg_and_die("write backup gdt");
