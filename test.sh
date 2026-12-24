@@ -15,7 +15,7 @@ echo "Testing help percentage syntax"
 ./genext2fs -h 2>&1 | grep -q '<blocks|N%>'
 
 origin_dir="$(dirname "$(realpath "$0")")"
-. $origin_dir/test-gen.lib
+. "$origin_dir/test-gen.lib"
 
 md5cmp () {
 	md5=`calc_digest`

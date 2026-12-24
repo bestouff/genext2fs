@@ -58,7 +58,7 @@ fgen () {
 	stdin=$1; blocks=$2; fname=$4
 	echo Testing $blocks blocks with with devices file $fname
 	gen_setup
-	cp $origin_dir/$fname $test_dir
+	cp "$origin_dir/$fname" "$test_dir"
 	TZ=UTC-11 touch -t 200502070321.43 $test_dir/$fname
 	if [ "$stdin" = "y" ]; then
 		./genext2fs -N 92 -b $blocks -D - -f -o Linux $test_img < $test_dir/$fname
@@ -83,9 +83,9 @@ lgen () {
 	TZ=UTC-11 touch -h -t 201309241353.59 symlink .
 	cd ..
 	if [ "$stdin" = "y" ]; then
-		./genext2fs -B $blocksz -N 234 -b $blocks -d $test_dir -D - -f -o Linux -q $test_img < $origin_dir/$devtable
+		./genext2fs -B $blocksz -N 234 -b $blocks -d $test_dir -D - -f -o Linux -q $test_img < "$origin_dir/$devtable"
 	else
-		./genext2fs -B $blocksz -N 234 -b $blocks -d $test_dir -D $origin_dir/$devtable -f -o Linux -q $test_img
+		./genext2fs -B $blocksz -N 234 -b $blocks -d $test_dir -D "$origin_dir/$devtable" -f -o Linux -q $test_img
 	fi
 }
 

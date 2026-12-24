@@ -59,5 +59,5 @@ AC_DEFINE([HAVE_LIBARCHIVE], [], [Description])
 fi
 
 AC_OUTPUT([Makefile],[
-chmod a+x $ac_top_srcdir/test-mount.sh $ac_top_srcdir/test.sh
+chmod a+x "$ac_top_srcdir/test-mount.sh" "$ac_top_srcdir/test.sh"
 ])
