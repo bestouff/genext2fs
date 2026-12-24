@@ -15,6 +15,48 @@ static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity)
 static const char *replacement_link;
 
 static void
+test_directory_tail_layout(void)
+{
+	int swap;
+	ext4_profile = 1;
+	for(swap = 0; swap <= 1; swap++) {
+		filesystem *fs = init_fs(128, 32, 0, 0, 0, 0, swap, "-", 0);
+		dirwalker dw;
+		blk_info *bi;
+		uint32 physical;
+		block buffer;
+		unsigned usable = BLOCKSIZE - EXT4_DIR_TAIL_SIZE;
+		fs->sb->s_feature_ro_compat |= EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
+		new_dir(fs, EXT2_ROOT_INO, ".", 1, &dw);
+		assert(dw.d.d_rec_len == usable);
+		shrink_dir(&dw, EXT2_ROOT_INO, "..", 2);
+		assert(!next_dir(&dw));
+		buffer = dir_data(&dw);
+		assert(!memcmp(buffer + usable, "\0\0\0\0\14\0\0\336\0\0\0\0", EXT4_DIR_TAIL_SIZE));
+		physical = alloc_blk(fs, EXT2_ROOT_INO);
+		memcpy(get_blk(fs, physical, &bi), buffer, BLOCKSIZE);
+		put_blk(bi);
+		put_dir(&dw);
+		assert(get_dir(fs, physical, &dw)->d_rec_len == 12);
+		assert(next_dir(&dw)->d_rec_len == usable - 12);
+		assert(!next_dir(&dw));
+		put_dir(&dw);
+		buffer = get_blk(fs, physical, &bi);
+		init_empty_directory_block(fs, buffer);
+		put_blk(bi);
+		assert(get_dir(fs, physical, &dw)->d_rec_len == usable);
+		assert(!next_dir(&dw));
+		put_dir(&dw);
+		free_blk(fs, physical);
+		/* This isolated layout test does not enable checksummed finalization. */
+		fs->sb->s_feature_ro_compat &= ~EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
+		finish_fs(fs);
+		free_fs(fs);
+	}
+	ext4_profile = 0;
+}
+
+static void
 test_checksum_primitives(void)
 {
 	const uint8 digits[] = "123456789", little[] = {0x78, 0x56, 0x34, 0x12};
@@ -610,6 +652,7 @@ main(int argc, char **argv)
 	}
 	test_xattr_swap();
 	test_checksum_primitives();
+	test_directory_tail_layout();
 	{
 		uint8 uuid[16];
 		const uint8 expected[] = {0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,

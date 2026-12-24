@@ -1432,6 +1432,32 @@ typedef struct
 	int need_flush;
 } dirwalker;
 
+static unsigned
+directory_data_size(filesystem *fs)
+{
+	return BLOCKSIZE - (fs->sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM ? EXT4_DIR_TAIL_SIZE : 0);
+}
+
+static void
+init_directory_tail(filesystem *fs, uint8 *buffer)
+{
+	if(directory_data_size(fs) != BLOCKSIZE) {
+		uint8 *tail = buffer + directory_data_size(fs);
+		memset(tail, 0, EXT4_DIR_TAIL_SIZE);
+		tail[4] = EXT4_DIR_TAIL_SIZE; /* little-endian rec_len = 12 */
+		tail[7] = EXT4_FT_DIR_CSUM;
+	}
+}
+
+static void
+init_empty_directory_block(filesystem *fs, uint8 *buffer)
+{
+	unsigned usable = directory_data_size(fs);
+	memset(buffer, 0, BLOCKSIZE);
+	((directory *)buffer)->d_rec_len = fs->swapit ? swab16(usable) : usable;
+	init_directory_tail(fs, buffer);
+}
+
 // Check that the current directory entry fits in the block, has a valid
 // record length and name length, so a corrupt -x image cannot make a walker
 // read past the block or loop forever on d_rec_len == 0.
@@ -1439,9 +1465,11 @@ static inline void
 check_dir_entry(const dirwalker *dw)
 {
 	uint32 off = (uint32)(dw->last_d - dw->b);
-	if (dw->d.d_rec_len < sizeof(directory) ||
+	unsigned usable = directory_data_size(dw->fs);
+	if (off > usable - sizeof(directory) ||
+	    dw->d.d_rec_len < sizeof(directory) ||
 	    (dw->d.d_rec_len & 3) != 0 ||
-	    dw->d.d_rec_len > BLOCKSIZE - off ||
+	    dw->d.d_rec_len > usable - off ||
 	    dw->d.d_name_len > dw->d.d_rec_len - sizeof(directory))
 		error_msg_and_die("corrupt directory entry in block %u", dw->nod);
 }
@@ -1481,7 +1509,7 @@ next_dir(dirwalker *dw)
 		memcpy(dw->last_d, &dw->d, sizeof(directory));
 	}
 
-	if (next_d - dw->b > BLOCKSIZE - sizeof(directory)) {
+	if (next_d - dw->b > directory_data_size(dw->fs) - sizeof(directory)) {
 		// no more directories in block b
 		dw->need_flush = 0;
 		return NULL;
@@ -1547,7 +1575,8 @@ new_dir(filesystem *fs, uint32 dnod, const char *name, int nlen, dirwalker *dw)
 	d = &dw->d;
 	d->d_inode = dnod;
 	d->d_file_type = inode_file_type(fs, dnod);
-	d->d_rec_len = BLOCKSIZE;
+	d->d_rec_len = directory_data_size(fs);
+	init_directory_tail(fs, dw->b);
 	d->d_name_len = nlen;
 	strncpy(((char *) dw->last_d) + sizeof(directory), name, nlen);
 	return d;
@@ -2370,7 +2399,7 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 		error_msg_and_die("bad name '%s' (contains a slash)", name);
 	nlen = strlen(name);
 	reclen = sizeof(directory) + rndup(nlen, 4);
-	if(nlen > 255 || reclen > BLOCKSIZE)
+	if(nlen > 255 || reclen > directory_data_size(fs))
 		error_msg_and_die("bad name '%s' (too long)", name);
 	node = get_nod(fs, nod, &ni);
 	if(node->i_links_count >= EXT2_LINK_MAX)
@@ -3283,7 +3312,7 @@ stats_entry(struct stats *stats, const char *path, int is_dir)
 	parent = stats_directory(stats, *full ? full : "/");
 	/* Sequential packing is an upper bound on add2dir's first-fit packing.
 	 * Duplicate entries may overestimate, but cannot make the image too small. */
-	if(parent->used + reclen > BLOCKSIZE) {
+	if(parent->used + reclen > BLOCKSIZE - (ext4_profile ? EXT4_DIR_TAIL_SIZE : 0)) {
 		parent->blocks++;
 		parent->used = 0;
 	}
@@ -4776,8 +4805,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 		nod = mkdir_fs(fs, EXT2_ROOT_INO, "lost+found", FM_IRWXU,
 			       0, 0, fs_timestamp, fs_timestamp);
 		b = get_workblk();
-		memset(b, 0, BLOCKSIZE);
-		((directory*)b)->d_rec_len = swapit ? swab16(BLOCKSIZE) : BLOCKSIZE;
+		init_empty_directory_block(fs, b);
 		inode_pos_init(fs, &ipos, nod, INODE_POS_EXTEND, NULL);
 		// It is always 16 blocks to start out with
 		for(i = 1; i < 16; i++)
