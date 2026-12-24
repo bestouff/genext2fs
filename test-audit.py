@@ -15,7 +15,7 @@ import re
 EXE = str(Path("genext2fs").resolve())
 
 
-def run(*args, input=None, ok=True):
+def run(*args, input=None, ok=True, error=None):
     result = subprocess.run(args, input=input, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=60)
     for diagnostic in (b"ERROR: AddressSanitizer", b"runtime error:",
@@ -27,11 +27,13 @@ def run(*args, input=None, ok=True):
     if not ok and result.returncode != 1:
         raise AssertionError((args, "expected clean rejection", result.returncode,
                               result.stderr.decode()))
+    if error is not None and error not in result.stderr:
+        raise AssertionError((args, "missing diagnostic", error, result.stderr.decode()))
     return result.stdout
 
 
-def generate(*args, ok=True, input=None):
-    return run(EXE, *map(str, args), ok=ok, input=input)
+def generate(*args, ok=True, input=None, error=None):
+    return run(EXE, *map(str, args), ok=ok, input=input, error=error)
 
 
 def debug(image, command, write=False):
@@ -85,6 +87,18 @@ def sparse_walk():
     debug("base.img", "set_inode_field /file file_acl 100", write=True)
     debug("base.img", "set_inode_field /file blocks 0", write=True)
     generate("-x", "base.img", "-g", "file", "bad.img", ok=False)
+
+
+def large_file_import():
+    Path("tree").mkdir()
+    generate("-b", 64, "-N", 32, "-m", 0, "-f", "base.img")
+    for size in (1 << 31, (1 << 32) + 1):
+        with open("tree/large", "wb") as source:
+            source.truncate(size)
+        # A tiny starting image avoids copying gigabytes. The file must be
+        # imported until space runs out, not skipped after ftell() overflows.
+        generate("-x", "base.img", "-d", "tree", "out.img", ok=False,
+                 error=b"couldn't allocate a block")
 
 
 def geometry():
@@ -254,7 +268,7 @@ def tar_numeric():
 
 
 if __name__ == "__main__":
-    for test in (sparse_walk, geometry, tar_pipe, corrupt_groups, device_read_error,
+    for test in (sparse_walk, large_file_import, geometry, tar_pipe, corrupt_groups, device_read_error,
                  revision_upgrade, numeric_options, verbose_output, tar_numeric):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()

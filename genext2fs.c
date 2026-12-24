@@ -3700,11 +3700,8 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 						perror_msg("Unable to open file %s", dent->d_name);
 						break;
 					}
-					if (fseek(fh, 0, SEEK_END) != 0 || (filesize = ftell(fh)) < 0) {
-						perror_msg("Unable to size file %s", dent->d_name);
-						fclose(fh);
-						break;
-					}
+					if (fseeko(fh, 0, SEEK_END) != 0 || (filesize = ftello(fh)) < 0)
+						perror_msg_and_die("Unable to size file %s", dent->d_name);
 					rewind(fh);
 					nod = mkfile_fs(fs, this_nod, name, mode, fh_read, fh, filesize, uid, gid, ctime, mtime);
 					fclose(fh);
