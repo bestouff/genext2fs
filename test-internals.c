@@ -14,6 +14,125 @@ static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity)
 
 static const char *replacement_link;
 
+/* Legal full-capacity nodes, with only the rightmost path full. Underfilled
+ * sibling chains force deep splits without exponentially large fixtures. */
+struct deep_extent_fixture {
+	filesystem *fs;
+	inode *node;
+	uint32 nod, logical, map[1024];
+	uint8 seen[4096];
+};
+
+static uint32
+deep_extent_alloc(struct deep_extent_fixture *fixture)
+{
+	uint32 physical = alloc_blk(fixture->fs, fixture->nod);
+	assert(physical < sizeof(fixture->seen) && !fixture->seen[physical]);
+	fixture->seen[physical] = 1;
+	fixture->node->i_blocks += INOBLK;
+	return physical;
+}
+
+static uint32
+deep_extent_subtree(struct deep_extent_fixture *fixture, unsigned height, int full)
+{
+	unsigned capacity = (BLOCKSIZE - 12) / 12, entries = full ? capacity : 1, i;
+	block buffer = get_workblk();
+	blk_info *bi;
+	uint32 physical;
+	ext_header(buffer, capacity, height);
+	ext_put16(buffer + 2, entries);
+	for(i = 0; i < entries; i++) {
+		uint8 *entry = buffer + 12 * (i + 1);
+		uint32 logical = fixture->logical;
+		if(height) {
+			physical = deep_extent_subtree(fixture, height - 1, full && i + 1 == entries);
+			ext_index(entry, logical, physical);
+		} else {
+			assert(logical < sizeof(fixture->map) / sizeof(fixture->map[0]));
+			physical = deep_extent_alloc(fixture);
+			fixture->map[fixture->logical++] = physical;
+			memset(get_blk(fixture->fs, physical, &bi), logical % 251 + 1, BLOCKSIZE);
+			put_blk(bi);
+			ext_put32(entry, logical);
+			ext_put16(entry + 4, 1);
+			ext_put32(entry + 8, physical);
+		}
+	}
+	/* Allocate the node after its children, so the final data block cannot
+	 * coalesce with the appended block and hide the full-path split. */
+	physical = deep_extent_alloc(fixture);
+	memcpy(get_blk(fixture->fs, physical, &bi), buffer, BLOCKSIZE);
+	put_blk(bi);
+	free_workblk(buffer);
+	return physical;
+}
+
+static void
+test_extent_deep_tree(void)
+{
+	uint32 saved_blocksize = blocksize;
+	unsigned depth;
+	blocksize = 1024;
+	ext4_profile = 1;
+	for(depth = 2; depth < 5; depth++) {
+		struct deep_extent_fixture fixture = {0};
+		filesystem *fs = fixture.fs = init_fs(4096, 64, 0, 0, 0, 0, 0, "-", 0);
+		nod_info *ni;
+		inode_pos pos;
+		blockwalker bw;
+		block expected = get_workblk();
+		uint32 before, i, physical;
+		uint8 *root;
+		fixture.nod = mknod_fs(fs, EXT2_ROOT_INO, "deep", FM_IFREG | 0644, 0, 0, 0, 0, 0, 0);
+		fixture.node = get_nod(fs, fixture.nod, &ni);
+		before = fs->sb->s_free_blocks_count;
+		root = (uint8 *)fixture.node->i_block;
+		ext_header(root, 4, depth);
+		ext_put16(root + 2, 4);
+		for(i = 0; i < 4; i++) {
+			uint32 first = fixture.logical;
+			physical = deep_extent_subtree(&fixture, depth - 1, i == 3);
+			ext_index(root + 12 * (i + 1), first, physical);
+		}
+		fixture.node->i_size = fixture.logical * BLOCKSIZE;
+		inode_pos_init(fs, &pos, fixture.nod, INODE_POS_EXTEND, NULL);
+		memset(expected, 0xa7, BLOCKSIZE);
+		extend_inode_blk(fs, &pos, expected, 1);
+		pos.inod->i_size += BLOCKSIZE;
+		assert(ext_get16(root + 6) == depth + 1);
+		inode_pos_finish(fs, &pos);
+		assert(fixture.node->i_blocks == (before - fs->sb->s_free_blocks_count) * INOBLK);
+		init_bw(&bw);
+		for(i = 0; i <= fixture.logical; i++) {
+			blk_info *bi;
+			physical = walk_bw(fs, fixture.nod, &bw, NULL, 0);
+			assert(physical && physical != WALK_END);
+			if(i < fixture.logical) assert(physical == fixture.map[i]);
+			else assert(physical < sizeof(fixture.seen) && !fixture.seen[physical]);
+			memset(expected, i < fixture.logical ? i % 251 + 1 : 0xa7, BLOCKSIZE);
+			assert(!memcmp(get_blk(fs, physical, &bi), expected, BLOCKSIZE));
+			put_blk(bi);
+		}
+		assert(walk_bw(fs, fixture.nod, &bw, NULL, 0) == WALK_END);
+		assert(bw.bnum * INOBLK == fixture.node->i_blocks);
+		inode_pos_init(fs, &pos, fixture.nod, INODE_POS_TRUNCATE, NULL);
+		assert(fs->sb->s_free_blocks_count == before && !pos.inod->i_blocks && !pos.inod->i_size);
+		assert(!ext_get16(root + 2) && !ext_get16(root + 6));
+		extend_inode_blk(fs, &pos, expected, 1);
+		pos.inod->i_size = BLOCKSIZE;
+		assert(pos.inod->i_blocks == INOBLK && fs->sb->s_free_blocks_count == before - 1);
+		assert(ext_get16(root + 2) == 1 && !ext_get16(root + 6));
+		inode_pos_finish(fs, &pos);
+		put_nod(ni);
+		finish_fs(fs);
+		free_fs(fs);
+		free_workblk(expected);
+	}
+	ext4_profile = 0;
+	blocksize = saved_blocksize;
+}
+
 static long long
 fixture_inode_seconds(uint32 low, uint32 extra)
 {
@@ -476,6 +595,7 @@ main(int argc, char **argv)
 	test_extent_encoding();
 	test_extent_length();
 	test_extent_mutation();
+	test_extent_deep_tree();
 	test_finish_swap();
 	test_changed_link();
 	test_sparse_mutation();
