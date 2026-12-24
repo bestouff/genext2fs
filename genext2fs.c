@@ -4695,9 +4695,10 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	fs->sb->s_inode_size = creation_inode_size();
 	fs->sb->s_feature_ro_compat = EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER;
 	if(ext4_profile) {
-		fs->sb->s_feature_ro_compat |= EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE;
+		fs->sb->s_feature_ro_compat |= EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
 		ext_put16((uint8 *)fs->sb + 0x15c, sizeof(inode_extra));
 		ext_put16((uint8 *)fs->sb + 0x15e, sizeof(inode_extra));
+		((uint8 *)fs->sb)[0x175] = 1; /* CRC32c */
 	}
 	fs->sb->s_reserved_gdt_blocks = resize_blocks;
 
@@ -5282,10 +5283,8 @@ print_fs(filesystem *fs)
 }
 
 static void
-finish_fs(filesystem *fs)
+flush_fs_caches(filesystem *fs)
 {
-	uint32 i, nbgroups, gdsz;
-
 	if (cache_flush(&fs->inodes))
 		error_msg_and_die("entry mismatch on inode cache flush");
 	if (cache_flush(&fs->blkmaps))
@@ -5294,17 +5293,156 @@ finish_fs(filesystem *fs)
 		error_msg_and_die("entry mismatch on gd cache flush");
 	if (cache_flush(&fs->blks))
 		error_msg_and_die("entry mismatch on block cache flush");
-	if(fs->swapit)
-		swap_sb(fs->sb);
-	// write primary superblock
-	if (fseek(fs->f, SUPERBLOCK_OFFSET, SEEK_SET))
-		perror_msg_and_die("fseek");
-	if(fwrite(fs->sb, SUPERBLOCK_SIZE, 1, fs->f) != 1)
-		perror_msg_and_die("output filesystem superblock");
+}
+
+/* Finalization owns disk bytes exclusively after the caches are emptied.
+ * Do not use get_nod/get_gd/get_blk here: later eviction of such a view could
+ * overwrite a completed checksum. No allocation or metadata mutation follows. */
+static void
+read_metadata(filesystem *fs, off_t offset, uint8 *buffer, size_t length)
+{
+	if(fseeko(fs->f, offset, SEEK_SET) || fread(buffer, length, 1, fs->f) != 1)
+		perror_msg_and_die("reading final metadata");
+}
+
+static void
+write_metadata(filesystem *fs, off_t offset, const uint8 *buffer, size_t length)
+{
+	if(fseeko(fs->f, offset, SEEK_SET) || fwrite(buffer, length, 1, fs->f) != 1)
+		perror_msg_and_die("writing final metadata");
+}
+
+static void
+checksum_directory(filesystem *fs, uint32 physical, uint32 seed)
+{
+	block buffer = get_workblk();
+	unsigned tail = BLOCKSIZE - EXT4_DIR_TAIL_SIZE;
+	read_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	if(ext_get32(buffer + tail) || ext_get16(buffer + tail + 4) != EXT4_DIR_TAIL_SIZE ||
+	   buffer[tail + 6] || buffer[tail + 7] != EXT4_FT_DIR_CSUM)
+		error_msg_and_die("missing directory checksum tail in block %u", physical);
+	ext_put32(buffer + tail + 8, crc32c(seed, buffer, tail));
+	write_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	free_workblk(buffer);
+}
+
+static void
+checksum_extents(filesystem *fs, const uint8 *root, uint32 seed, int directory_data)
+{
+	unsigned i, entries = ext_get16(root + 2), depth = ext_get16(root + 6);
+	ext_check(root);
+	for(i = 0; i < entries; i++) {
+		const uint8 *entry = root + 12 * (i + 1);
+		if(depth) {
+			uint32 physical = ext_get32(entry + 4);
+			block child = get_workblk();
+			unsigned tail;
+			read_metadata(fs, (off_t)physical * BLOCKSIZE, child, BLOCKSIZE);
+			checksum_extents(fs, child, seed, directory_data);
+			tail = 12 + ext_get16(child + 4) * 12;
+			if(tail > BLOCKSIZE - sizeof(uint32))
+				error_msg_and_die("extent checksum tail outside block %u", physical);
+			ext_put32(child + tail, crc32c(seed, child, tail));
+			write_metadata(fs, (off_t)physical * BLOCKSIZE, child, BLOCKSIZE);
+			free_workblk(child);
+		} else if(directory_data) {
+			unsigned j, length = ext_get16(entry + 4);
+			uint32 physical = ext_get32(entry + 8);
+			for(j = 0; j < length; j++) checksum_directory(fs, physical + j, seed);
+		}
+	}
+}
+
+static void
+checksum_xattr(filesystem *fs, uint32 physical, uint32 seed)
+{
+	block buffer = get_workblk();
+	uint8 block_number[8] = {0};
+	read_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	if(ext_get32(buffer) != EXT2_XATTR_MAGIC)
+		error_msg_and_die("invalid external attribute block %u", physical);
+	ext_put32(block_number, physical);
+	seed = crc32c(seed, block_number, sizeof(block_number));
+	ext_put32(buffer + offsetof(struct ext2_xattr_header, h_checksum), 0);
+	ext_put32(buffer + offsetof(struct ext2_xattr_header, h_checksum), crc32c(seed, buffer, BLOCKSIZE));
+	write_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	free_workblk(buffer);
+}
+
+static void
+checksum_metadata(filesystem *fs)
+{
+	uint32 groups = GRP_NBGROUPS(fs), group;
+	uint32 seed = crc32c(UINT32_MAX, fs->sb->s_uuid, sizeof(fs->sb->s_uuid));
+	size_t gdt_size = rndup(groups * sizeof(groupdescriptor), BLOCKSIZE);
+	uint8 *gdt = malloc(gdt_size);
+	block bitmap = get_workblk(), record = get_workblk();
+	unsigned stride = inode_record_size(fs);
+	if(!gdt) error_msg_and_die("out of memory finalizing descriptors");
+	read_metadata(fs, (off_t)GDS_START * BLOCKSIZE, gdt, gdt_size);
+	for(group = 0; group < groups; group++) {
+		uint8 *gd = gdt + group * sizeof(groupdescriptor);
+		uint32 j, table = ext_get32(gd + 8);
+		read_metadata(fs, (off_t)ext_get32(gd) * BLOCKSIZE, bitmap, BLOCKSIZE);
+		ext_put16(gd + 0x18, crc32c(seed, bitmap, fs->sb->s_blocks_per_group / 8));
+		read_metadata(fs, (off_t)ext_get32(gd + 4) * BLOCKSIZE, bitmap, BLOCKSIZE);
+		ext_put16(gd + 0x1a, crc32c(seed, bitmap, fs->sb->s_inodes_per_group / 8));
+		for(j = 0; j < group_inode_count(fs, group); j++) {
+			uint32 number, inode_seed, checksum, acl;
+			unsigned mode;
+			off_t offset;
+			if(!allocated(bitmap, j + 1)) continue;
+			number = group * fs->sb->s_inodes_per_group + j + 1;
+			offset = (off_t)table * BLOCKSIZE + (off_t)j * stride;
+			read_metadata(fs, offset, record, stride);
+			inode_seed = crc32c_le32(crc32c_le32(seed, number), ext_get32(record + 0x64));
+			mode = ext_get16(record) & FM_IFMT;
+			if(ext_get32(record + 0x20) & EXT4_EXTENTS_FL)
+				checksum_extents(fs, record + 0x28, inode_seed, mode == FM_IFDIR);
+			else if(mode == FM_IFDIR)
+				error_msg_and_die("checksum finalization requires extent-mapped directories");
+			acl = ext_get32(record + 0x68);
+			if(acl) checksum_xattr(fs, acl, seed);
+			ext_put16(record + EXT4_INODE_CHECKSUM_LO, 0);
+			if(stride >= EXTRA_OFFSET(i_checksum_hi) + 2 && ext_get16(record + 0x80) >= 4)
+				ext_put16(record + EXTRA_OFFSET(i_checksum_hi), 0);
+			checksum = crc32c(inode_seed, record, stride);
+			ext_put16(record + EXT4_INODE_CHECKSUM_LO, checksum);
+			if(stride >= EXTRA_OFFSET(i_checksum_hi) + 2 && ext_get16(record + 0x80) >= 4)
+				ext_put16(record + EXTRA_OFFSET(i_checksum_hi), checksum >> 16);
+			write_metadata(fs, offset, record, stride);
+		}
+		/* Bitmap fields must be installed before the descriptor checksum. */
+		ext_put16(gd + 0x1e, 0);
+		ext_put16(gd + 0x1e, crc32c(crc32c_le32(seed, group), gd, sizeof(groupdescriptor)));
+	}
+	write_metadata(fs, (off_t)GDS_START * BLOCKSIZE, gdt, gdt_size);
+	free_workblk(record);
+	free_workblk(bitmap);
+	free(gdt);
+}
+
+static void
+write_superblock(filesystem *fs, off_t offset, uint32 group)
+{
+	superblock disk = *fs->sb;
+	disk.s_block_group_nr = group;
+	if(fs->swapit) swap_sb(&disk);
+	if(fs->sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
+		ext_put32((uint8 *)&disk + EXT4_SUPER_CHECKSUM, crc32c(UINT32_MAX, (uint8 *)&disk, EXT4_SUPER_CHECKSUM));
+	write_metadata(fs, offset, (const uint8 *)&disk, sizeof(disk));
+}
+
+static void
+finish_fs(filesystem *fs)
+{
+	uint32 i, nbgroups, gdsz;
+	flush_fs_caches(fs);
+	if(fs->sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
+		checksum_metadata(fs);
+	write_superblock(fs, SUPERBLOCK_OFFSET, 0);
 
 	// write backup superblock+GDT copies for sparse_super groups
-	if(fs->swapit)
-		swap_sb(fs->sb);
 	if(fs->sb->s_feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
 	{
 		uint32 blocks_per_group = fs->sb->s_blocks_per_group;
@@ -5335,15 +5473,7 @@ finish_fs(filesystem *fs)
 			sb_offset = (off_t)group_start * BLOCKSIZE;
 
 			// write backup superblock with correct block_group_nr
-			fs->sb->s_block_group_nr = i;
-			if(fs->swapit)
-				swap_sb(fs->sb);
-			if(fseeko(fs->f, sb_offset, SEEK_SET))
-				perror_msg_and_die("fseek backup sb");
-			if(fwrite(fs->sb, SUPERBLOCK_SIZE, 1, fs->f) != 1)
-				perror_msg_and_die("write backup superblock");
-			if(fs->swapit)
-				swap_sb(fs->sb);
+			write_superblock(fs, sb_offset, i);
 
 			// write backup GDT
 			if(fseeko(fs->f, sb_offset + BLOCKSIZE, SEEK_SET))
@@ -5353,8 +5483,6 @@ finish_fs(filesystem *fs)
 		}
 		free(gdt_buf);
 
-		// restore primary superblock's block_group_nr
-		fs->sb->s_block_group_nr = 0;
 	}
 }
 
@@ -5494,7 +5622,7 @@ showhelp(void)
 	"  -4, --ext4                        Create a new extent-based ext4 image.\n"
 	"      --uuid <UUID>                 Set the UUID of a new filesystem.\n"
 	"  -F, --filetype                    Store file types in directory entries.\n"
-	"  -j, --journal                     Create an internal ext3 journal.\n"
+	"  -j, --journal                     Create an internal journal.\n"
 	"  -J, --journal-blocks <blocks>     Set journal size (implies -j).\n"
 	"  -R, --resize-reserve <blocks>     Reserve GDT blocks per superblock group for growth.\n"
 	"  -h, --help\n"

@@ -36,8 +36,8 @@ OPTIONS
 **-4, --ext4**
 
 Create a new ext4 image with extent-mapped regular files and directories and
-directory file types enabled. This development profile uses 256-byte inodes
-and 32-byte group descriptors, without metadata checksums. Symlinks, devices,
+directory file types enabled, 256-byte inodes, extended timestamps, and metadata
+checksums. Group descriptors remain 32 bytes. Symlinks, devices,
 the resize inode, and the optional journal retain their existing layouts.
 Extent trees grow through depth 5; initialized runs contain at most 32768
 blocks, and holes remain unmapped logical positions. Existing image/block,
@@ -56,6 +56,15 @@ Ext4 stores extended seconds and available source nanoseconds. Birthtime is
 the selected filesystem creation timestamp, with zero nanoseconds, for every
 created file, directory, symlink, device, and active special inode; it does not
 depend on host birthtime support. Inactive reserved inodes retain zero times.
+
+Ext4 metadata uses CRC32c checksums for superblocks (including backups), group
+descriptors, allocation bitmaps, full inode records, linear directory blocks,
+external extent nodes, and external xattr blocks. Directory checksum tails
+reserve 12 bytes per block from construction. Checksums cover finalized
+little-endian bytes; they detect metadata corruption, not file-content damage
+or malicious changes. Journaling remains optional and does not enable journal
+checksum features. This profile does not enable `64BIT`, `GDT_CSUM`,
+`CSUM_SEED`, `FLEX_BG`, directory indexing, or in-inode xattrs.
 
 **-x, --starting-image image**
 

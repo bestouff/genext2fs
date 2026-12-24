@@ -46,8 +46,8 @@ The filesystem image size in blocks can be minimised by trial and error.
 .TP
 .BI "\-4, \-\-ext4"
 Create a new ext4 image with extent-mapped regular files and directories and
-directory file types enabled. This development profile uses 256-byte inodes
-and 32-byte group descriptors, without metadata checksums. Symlinks, devices,
+directory file types enabled, 256-byte inodes, extended timestamps, and metadata
+checksums. Group descriptors remain 32 bytes. Symlinks, devices,
 the resize inode, and the optional journal retain their existing layouts.
 Ext4 inode records reserve 32 initialized extra bytes (EXTRA_ISIZE); ext2
 records remain 128 bytes. Inode-table sizing uses the selected record stride.
@@ -55,6 +55,13 @@ Ext4 stores extended seconds and available source nanoseconds. Birthtime of
 created entries and active special inodes is the selected filesystem creation
 timestamp with zero nanoseconds, independent of host birthtime support.
 Inactive reserved inodes retain zero times.
+CRC32c protects superblocks and backups, group descriptors, allocation bitmaps,
+full inode records, linear directory blocks, external extent nodes, and
+external xattr blocks. Directory tails reserve 12 bytes per block during
+construction. These checksums detect metadata corruption, not file-content
+damage or malicious changes. Journaling remains optional, without journal
+checksum features. The profile does not enable 64BIT, GDT_CSUM, CSUM_SEED,
+FLEX_BG, directory indexing, or in-inode xattrs.
 Extent trees support depth 5 and initialized runs of at most 32768 blocks.
 Holes retain their logical positions without allocated data blocks.
 Existing image-size and special-file limits still apply.

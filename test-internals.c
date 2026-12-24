@@ -26,6 +26,7 @@ test_directory_tail_layout(void)
 		uint32 physical;
 		block buffer;
 		unsigned usable = BLOCKSIZE - EXT4_DIR_TAIL_SIZE;
+		uint32 original_flags = fs->sb->s_feature_ro_compat;
 		fs->sb->s_feature_ro_compat |= EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
 		new_dir(fs, EXT2_ROOT_INO, ".", 1, &dw);
 		assert(dw.d.d_rec_len == usable);
@@ -48,9 +49,9 @@ test_directory_tail_layout(void)
 		assert(!next_dir(&dw));
 		put_dir(&dw);
 		free_blk(fs, physical);
-		/* This isolated layout test does not enable checksummed finalization. */
-		fs->sb->s_feature_ro_compat &= ~EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
-		finish_fs(fs);
+		fs->sb->s_feature_ro_compat = original_flags;
+		if(swap) flush_fs_caches(fs); /* Synthetic opposite-endian cache bytes. */
+		else finish_fs(fs);
 		free_fs(fs);
 	}
 	ext4_profile = 0;
@@ -130,13 +131,34 @@ deep_extent_subtree(struct deep_extent_fixture *fixture, unsigned height, int fu
 	return physical;
 }
 
+static unsigned
+test_extent_node_checksums(filesystem *fs, const uint8 *root, uint32 seed)
+{
+	unsigned i, nodes = 0;
+	if(!ext_get16(root + 6)) return 0;
+	for(i = 0; i < ext_get16(root + 2); i++) {
+		uint32 physical = ext_get32(root + 12 * (i + 1) + 4);
+		block child = get_workblk();
+		unsigned tail;
+		read_metadata(fs, (off_t)physical * BLOCKSIZE, child, BLOCKSIZE);
+		assert(ext_get16(child + 4) == (BLOCKSIZE - 12) / 12);
+		assert(ext_get16(child + 6) + 1 == ext_get16(root + 6));
+		tail = 12 + ext_get16(child + 4) * 12;
+		assert(ext_get32(child + tail) == crc32c(seed, child, tail));
+		nodes += 1 + test_extent_node_checksums(fs, child, seed);
+		free_workblk(child);
+	}
+	return nodes;
+}
+
 static void
 test_extent_deep_tree(void)
 {
 	uint32 saved_blocksize = blocksize;
-	unsigned depth;
+	unsigned depth, checksums;
 	blocksize = 1024;
 	ext4_profile = 1;
+	for(checksums = 0; checksums <= 1; checksums++)
 	for(depth = 2; depth < 5; depth++) {
 		struct deep_extent_fixture fixture = {0};
 		filesystem *fs = fixture.fs = init_fs(4096, 64, 0, 0, 0, 0, 0, "-", 0);
@@ -178,6 +200,20 @@ test_extent_deep_tree(void)
 		}
 		assert(walk_bw(fs, fixture.nod, &bw, NULL, 0) == WALK_END);
 		assert(bw.bnum * INOBLK == fixture.node->i_blocks);
+		if(checksums) {
+			uint8 root_copy[60], prefix[8];
+			uint32 seed = crc32c(UINT32_MAX, fs->sb->s_uuid, 16);
+			memcpy(root_copy, root, sizeof(root_copy));
+			ext_put32(prefix, fixture.nod);
+			ext_put32(prefix + 4, fixture.node->i_version);
+			seed = crc32c(seed, prefix, sizeof(prefix));
+			put_nod(ni);
+			finish_fs(fs); /* Terminal raw-byte boundary: no mutation follows. */
+			assert(test_extent_node_checksums(fs, root_copy, seed) > depth);
+			free_fs(fs);
+			free_workblk(expected);
+			continue;
+		}
 		inode_pos_init(fs, &pos, fixture.nod, INODE_POS_TRUNCATE, NULL);
 		assert(fs->sb->s_free_blocks_count == before && !pos.inod->i_blocks && !pos.inod->i_size);
 		assert(!ext_get16(root + 2) && !ext_get16(root + 6));
@@ -261,10 +297,17 @@ test_superblock_timestamps(void)
 		assert(original.s_mkfs_time == 0x7fffffffU);
 		assert(original.s_lastcheck == 0x7fffffffU);
 		assert(raw[0x274] == 3 && raw[0x276] == 3 && raw[0x277] == 3);
-		finish_fs(fs);
+		if(swap) {
+			/* Exercise the swapping serializer, not raw finalization of this
+			 * synthetic opposite-endian (noncanonical) inode table. */
+			flush_fs_caches(fs);
+			write_superblock(fs, SUPERBLOCK_OFFSET, 0);
+		} else finish_fs(fs);
 		assert(!memcmp(fs->sb, &original, sizeof(original)));
 		assert(!fseeko(fs->f, SUPERBLOCK_OFFSET, SEEK_SET));
 		assert(fread(&disk, sizeof(disk), 1, fs->f) == 1);
+		assert(ext_get32((uint8 *)&disk + EXT4_SUPER_CHECKSUM) == crc32c(UINT32_MAX, (uint8 *)&disk, EXT4_SUPER_CHECKSUM));
+		ext_put32((uint8 *)&disk + EXT4_SUPER_CHECKSUM, 0);
 		if(swap) swap_sb(&disk);
 		assert(!memcmp(&disk, &original, sizeof(disk)));
 		free_fs(fs);
@@ -316,7 +359,8 @@ test_inode_stride(void)
 		if(profile)
 			assert(ext_get32((uint8 *)next + EXTRA_OFFSET(i_projid)) == 0x89abcdef);
 		put_nod(next_ni);
-		finish_fs(fs);
+		if(swap && profile) flush_fs_caches(fs);
+		else finish_fs(fs);
 		free_fs(fs);
 	}
 	ext4_profile = 0;
@@ -425,7 +469,9 @@ test_extent_mutation(void)
 		pos.inod->i_size = BLOCKSIZE;
 		assert(pos.inod->i_blocks == 2 * INOBLK);
 		inode_pos_finish(fs, &pos);
-		finish_fs(fs);
+		/* This mapping/accounting fixture uses an intentionally empty EA
+		 * block; serialize its cache views without format finalization. */
+		flush_fs_caches(fs);
 		free_fs(fs);
 		free_workblk(data);
 	}

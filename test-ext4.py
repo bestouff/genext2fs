@@ -30,6 +30,18 @@ def debug(image, command):
     return run("debugfs", "-R", command, image)
 
 
+def crc32c(crc, data):
+    # Bitwise oracle, independent of the C writer's table implementation.
+    for byte in data:
+        crc ^= byte
+        for bit in range(8):
+            crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+    return crc
+
+
+assert crc32c(0xffffffff, b"123456789") ^ 0xffffffff == 0xe3069283
+
+
 class Image:
     """Independent little-endian decoder for the emitted extent subset."""
 
@@ -43,6 +55,10 @@ class Image:
         assert self.u32(1024 + 100) & 0x40  # EXTRA_ISIZE
         assert struct.unpack_from("<HH", self.data, 1024 + 0x15c) == (32, 32)
         assert self.u32(1024 + 96) == 0x42  # FILETYPE | EXTENTS only
+        assert self.u32(1024 + 100) & ~2 == 0x441  # no GDT_CSUM, 64BIT or CSUM_SEED
+        assert self.data[1024 + 0x175] == 1
+        self.seed = crc32c(0xffffffff, self.data[1024 + 0x68:1024 + 0x78])
+        self.check_metadata()
 
     def u32(self, offset):
         return struct.unpack_from("<I", self.data, offset)[0]
@@ -56,7 +72,7 @@ class Image:
         assert record[160:] == bytes(96)
         return record
 
-    def tree(self, root):
+    def tree(self, root, seed=None):
         magic, count, capacity, depth, generation = struct.unpack_from("<HHHHI", root)
         assert magic == 0xf30a and count <= capacity and depth <= 5
         assert capacity == (4 if len(root) == 60 else (self.bs - 12) // 12)
@@ -72,7 +88,13 @@ class Image:
                 assert high == 0
                 child = self.data[physical * self.bs:(physical + 1) * self.bs]
                 assert struct.unpack_from("<H", child, 6)[0] == depth - 1
-                children, descendants = self.tree(child)
+                if seed is not None:
+                    tail = 12 + struct.unpack_from("<H", child, 4)[0] * 12
+                    assert struct.unpack_from("<I", child, tail)[0] == crc32c(seed, child[:tail])
+                    assert child[tail + 4:] == bytes(self.bs - tail - 4)
+                    if self.bs == 2048:
+                        assert tail == 2040
+                children, descendants = self.tree(child, seed)
                 assert children[0][0] == logical
                 runs += children
                 nodes += 1 + descendants
@@ -82,6 +104,77 @@ class Image:
                 runs.append((logical, length, physical))
         return runs, nodes
 
+    def check_metadata(self):
+        first, blocks, bpg = self.u32(1024 + 20), self.u32(1024 + 4), self.u32(1024 + 32)
+        groups = (blocks - first + bpg - 1) // bpg
+        start = (2 if self.bs == 1024 else 1) * self.bs
+        gdt_size = ((groups * 32 + self.bs - 1) // self.bs) * self.bs
+        gdt = self.data[start:start + gdt_size]
+        primary = self.data[1024:2048]
+        for group in range(groups):
+            has_super = group in (0, 1)
+            for base in (3, 5, 7):
+                power = base
+                while power < group:
+                    power *= base
+                has_super |= power == group
+            if has_super:
+                offset = 1024 if group == 0 else (first + group * bpg) * self.bs
+                sb = bytearray(self.data[offset:offset + 1024])
+                assert struct.unpack_from("<H", sb, 0x5a)[0] == group
+                assert struct.unpack_from("<I", sb, 1020)[0] == crc32c(0xffffffff, sb[:1020])
+                if group:
+                    assert self.data[offset + self.bs:offset + self.bs + gdt_size] == gdt
+                sb[0x5a:0x5c], sb[1020:] = primary[0x5a:0x5c], primary[1020:]
+                assert bytes(sb) == primary
+            gd = bytearray(gdt[group * 32:(group + 1) * 32])
+            expected = struct.unpack_from("<H", gd, 30)[0]
+            gd[30:32] = bytes(2)
+            assert expected == crc32c(self.seed, struct.pack("<I", group) + gd) & 0xffff
+            bbm, ibm = struct.unpack_from("<II", gd)
+            for physical, length, checksum_offset in ((bbm, bpg // 8, 24), (ibm, self.ipg // 8, 26)):
+                bitmap = self.data[physical * self.bs:physical * self.bs + length]
+                assert struct.unpack_from("<H", gd, checksum_offset)[0] == crc32c(self.seed, bitmap) & 0xffff
+            bitmap = self.data[ibm * self.bs:(ibm + 1) * self.bs]
+            for index in range(self.ipg):
+                if not bitmap[index // 8] >> (index % 8) & 1:
+                    continue
+                number = group * self.ipg + index + 1
+                record = bytearray(self.inode(number))
+                generation = struct.unpack_from("<I", record, 100)[0]
+                seed = crc32c(self.seed, struct.pack("<II", number, generation))
+                expected = struct.unpack_from("<H", record, 0x7c)[0] | struct.unpack_from("<H", record, 0x82)[0] << 16
+                record[0x7c:0x7e], record[0x82:0x84] = bytes(2), bytes(2)
+                assert expected == crc32c(seed, record)
+                mode = struct.unpack_from("<H", record)[0] & 0xf000
+                if struct.unpack_from("<I", record, 32)[0] & 0x80000:
+                    runs, nodes = self.tree(record[40:100], seed)
+                    if mode == 0x4000:
+                        assert sum(r[1] for r in runs) * self.bs == struct.unpack_from("<I", record, 4)[0]
+                        for logical, length, physical in runs:
+                            for block in range(physical, physical + length):
+                                data = self.data[block * self.bs:(block + 1) * self.bs]
+                                assert data[-12:-4] == b"\0\0\0\0\x0c\0\0\xde"
+                                assert struct.unpack_from("<I", data, self.bs - 4)[0] == crc32c(seed, data[:-12])
+                                pos = 0
+                                while pos < self.bs - 12:
+                                    rec_len = struct.unpack_from("<H", data, pos + 4)[0]
+                                    assert rec_len >= 8 and rec_len % 4 == 0
+                                    assert data[pos + 6] <= rec_len - 8
+                                    pos += rec_len
+                                assert pos == self.bs - 12
+                acl = struct.unpack_from("<I", record, 104)[0]
+                if acl:
+                    data = bytearray(self.data[acl * self.bs:(acl + 1) * self.bs])
+                    assert struct.unpack_from("<I", data)[0] == 0xea020000
+                    expected = struct.unpack_from("<I", data, 16)[0]
+                    data[16:20] = bytes(4)
+                    assert expected == crc32c(crc32c(self.seed, struct.pack("<Q", acl)), data)
+                if number == 8 and self.u32(1024 + 92) & 4:
+                    physical = struct.unpack_from("<I", record, 40)[0]
+                    journal = self.data[physical * self.bs:(physical + 1) * self.bs]
+                    assert journal[28:32] == bytes(4) and journal[36:48] == bytes(12)
+
 
 def ino(image, name):
     return int(re.search(rb"Inode:\s+(\d+)", debug(image, "stat /" + name))[1])
@@ -89,6 +182,9 @@ def ino(image, name):
 
 def fixture(bs):
     Path("tree/empty-dir").mkdir(parents=True)
+    Path("tree/many").mkdir()
+    for i in range(84):
+        Path("tree/many", f"{i:03d}-" + "n" * 96).touch()
     Path("tree/empty").touch()
     Path("tree/packed").write_bytes(b"packed data!" * (bs * 40 // 12))
     os.link("tree/packed", "tree/hardlink")
@@ -107,9 +203,17 @@ def fixture(bs):
     if hasattr(os, "setxattr"):
         try:
             os.setxattr("tree/fragmented", "user.ext4-test", b"extent attributes")
+            os.setxattr("tree/many", "user.directory", b"directory attributes")
             xattrs = True
         except OSError:
             pass
+        try:
+            acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, permission, owner)
+                for tag, permission, owner in ((1, 6, 0xffffffff), (2, 4, 12345),
+                                               (4, 4, 0xffffffff), (16, 4, 0xffffffff), (32, 4, 0xffffffff)))
+            os.setxattr("tree/packed", "system.posix_acl_access", acl)
+        except OSError:
+            pass  # Host ACL capability is optional; user.* remains covered.
     Path("devices").write_text("/device c 600 0 0 1 3 0 0 -\n/fifo p 600 0 0 0 0 0 0 -\n")
     return xattrs
 
@@ -136,10 +240,12 @@ def verify(image, bs, xattrs):
             assert all(length == 1 and logical % 2 for logical, length, physical in runs)
             if xattrs:
                 assert acl and b"extent attributes" in debug(image, "ea_list /fragmented")
-    for name in ("", "empty-dir"):
+    for name in ("", "empty-dir", "many"):
         node = disk.inode(2 if not name else ino(image, name))
         assert struct.unpack_from("<I", node, 32)[0] & 0x80000
         disk.tree(node[40:100])
+        if name == "many":
+            assert struct.unpack_from("<I", node, 4)[0] > bs
     for name in ("fast", "slow", "device", "fifo"):
         node = disk.inode(ino(image, name))
         assert not struct.unpack_from("<I", node, 32)[0] & 0x80000
@@ -159,6 +265,7 @@ def test_block_size(bs):
     assert int(blocks[0]) == int(blocks[-1]) == 0
     run(EXE, *options, "repeat.img")
     assert Path("dir.img").read_bytes() == Path("repeat.img").read_bytes()
+    assert run(EXE, *options, "-") == Path("dir.img").read_bytes()
     with tarfile.open("input.tar", "w", format=tarfile.GNU_FORMAT) as archive:
         for path in sorted(Path("tree").iterdir()):
             archive.add(path, arcname=path.name)
@@ -228,6 +335,8 @@ def test_uuid():
         assert data[journal * 1024 + 48:journal * 1024 + 64] == expected
         run(EXE, *options, "uuid-repeat.img")
         assert data == Path("uuid-repeat.img").read_bytes()
+        if profile:
+            Image("uuid.img")
         run(EXE, *profile, "-B", 1024, "-f", "default-uuid.img")
         assert Path("default-uuid.img").read_bytes()[1024 + 0x68:1024 + 0x78] == bytes(16)
     Path("uuid-untouched").write_bytes(b"keep UUID destination")
@@ -390,6 +499,18 @@ def test_timestamps(bs):
         assert times["mtime"] == times["atime"] == (4294967297, 123456789)
         assert times["crtime"] == (0, 0)
         run("e2fsck", "-fn", "pax-time.img")
+        with tarfile.open("namespace-pax.tar", "w", format=tarfile.PAX_FORMAT) as archive:
+            entry = tarfile.TarInfo("namespaces")
+            entry.size, entry.mtime = 1, 0
+            entry.pax_headers = {"SCHILY.xattr.user.test": "user value",
+                                 "SCHILY.xattr.security.test": "security value",
+                                 "SCHILY.xattr.trusted.test": "trusted value"}
+            archive.addfile(entry, io.BytesIO(b"x"))
+        run(EXE, "-4", "-B", bs, "-f", "-m", 0, "-X", "-a", "namespace-pax.tar", "namespace-pax.img")
+        run("e2fsck", "-fn", "namespace-pax.img")
+        Image("namespace-pax.img")
+        attributes = debug("namespace-pax.img", "ea_list /namespaces")
+        assert all(name in attributes for name in (b"user.test", b"security.test", b"trusted.test"))
         run(EXE, "-4", "-B", bs, "-t", maximum, "-m", 0, "-a", "time-pax.tar", "pax-normalized.img")
         times = inode_times(Image("pax-normalized.img").inode(ino("pax-normalized.img", "precise")))
         assert all(value == (maximum, 0) for value in times.values())
