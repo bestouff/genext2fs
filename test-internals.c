@@ -14,6 +14,26 @@ static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity)
 
 static const char *replacement_link;
 
+static void
+test_checksum_primitives(void)
+{
+	const uint8 digits[] = "123456789", little[] = {0x78, 0x56, 0x34, 0x12};
+	uint8 zero[32] = {0};
+	uint32 crc = crc32c(UINT32_MAX, digits, 9);
+	assert((crc ^ UINT32_MAX) == 0xe3069283U);
+	assert((crc32c(UINT32_MAX, zero, sizeof(zero)) ^ UINT32_MAX) == 0x8a9136aaU);
+	assert(crc32c(UINT32_MAX, digits, 0) == UINT32_MAX);
+	assert(crc32c(crc32c(UINT32_MAX, digits, 4), digits + 4, 5) == crc);
+	assert(crc32c_le32(crc, 0x12345678) == crc32c(crc, little, sizeof(little)));
+	assert(sizeof(groupdescriptor) == 32 && sizeof(directory_tail) == EXT4_DIR_TAIL_SIZE);
+	assert(offsetof(groupdescriptor, bg_block_bitmap_csum_lo) == 0x18);
+	assert(offsetof(groupdescriptor, bg_inode_bitmap_csum_lo) == 0x1a);
+	assert(offsetof(groupdescriptor, bg_checksum) == 0x1e);
+	assert(offsetof(directory_tail, checksum) == 8);
+	assert(offsetof(struct ext2_xattr_header, h_checksum) == 0x10);
+	assert(EXTRA_OFFSET(i_checksum_hi) == 0x82);
+}
+
 /* Legal full-capacity nodes, with only the rightmost path full. Underfilled
  * sibling chains force deep splits without exponentially large fixtures. */
 struct deep_extent_fixture {
@@ -589,6 +609,7 @@ main(int argc, char **argv)
 		bad_xattr(!strcmp(argv[1], "truncated-xattr"));
 	}
 	test_xattr_swap();
+	test_checksum_primitives();
 	{
 		uint8 uuid[16];
 		const uint8 expected[] = {0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,

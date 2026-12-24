@@ -634,6 +634,11 @@ is_blk_empty(uint8 *b)
 #define EXT4_INODE_SIZE                          256
 #define EXT4_TIME_MIN                            (-2147483647LL - 1)
 #define EXT4_TIME_MAX                            0x37fffffffLL
+#define EXT4_FEATURE_RO_COMPAT_METADATA_CSUM     0x0400
+#define EXT4_INODE_CHECKSUM_LO                   0x7c
+#define EXT4_SUPER_CHECKSUM                      0x3fc
+#define EXT4_DIR_TAIL_SIZE                       12
+#define EXT4_FT_DIR_CSUM                         0xde
 
 /* Creation policy only: mapping is always selected by the inode flag. */
 static int ext4_profile;
@@ -666,7 +671,8 @@ struct ext2_xattr_header {
 	uint32 h_refcount;
 	uint32 h_blocks;
 	uint32 h_hash;
-	uint32 h_reserved[4];
+	uint32 h_checksum;
+	uint32 h_reserved[3];
 };
 
 struct ext2_xattr_entry {
@@ -686,7 +692,12 @@ struct ext2_xattr_entry {
 	udecl16(bg_free_blocks_count)  /* Free blocks in the group */ \
 	udecl16(bg_free_inodes_count)  /* Free inodes in the group */ \
 	udecl16(bg_used_dirs_count)    /* Number of directories in the group */ \
-	udecl16(bg_pad)
+	udecl16(bg_flags) \
+	udecl32(bg_exclude_bitmap_lo) \
+	udecl16(bg_block_bitmap_csum_lo) \
+	udecl16(bg_inode_bitmap_csum_lo) \
+	udecl16(bg_itable_unused_lo) \
+	udecl16(bg_checksum)
 
 #define inode_decl \
 	udecl16(i_mode)                /* Entry type and file mode */ \
@@ -736,7 +747,6 @@ typedef struct
 typedef struct
 {
 	groupdescriptor_decl
-	uint32 bg_reserved[3];
 } groupdescriptor;
 
 typedef struct
@@ -757,6 +767,13 @@ typedef struct
 {
 	directory_decl
 } directory;
+
+typedef struct {
+	uint32 reserved_zero1;
+	uint16 rec_len;
+	uint8 reserved_zero2, file_type;
+	uint32 checksum;
+} directory_tail;
 
 typedef uint8 *block;
 
@@ -891,6 +908,7 @@ swap_xattr(block b)
 	hdr->h_refcount = swab32(hdr->h_refcount);
 	hdr->h_blocks = swab32(hdr->h_blocks);
 	hdr->h_hash = swab32(hdr->h_hash);
+	hdr->h_checksum = swab32(hdr->h_checksum);
 
 	while(offset <= BLOCKSIZE - sizeof(uint32)) {
 		struct ext2_xattr_entry *entry;
@@ -1812,6 +1830,35 @@ ext_put32(uint8 *p, uint32 value)
 {
 	ext_put16(p, value);
 	ext_put16(p + 2, value >> 16);
+}
+
+/* Reflected Castagnoli CRC, ext4's running-state convention: no final xor.
+ * A small portable table avoids CPU-specific instructions and dependencies. */
+static uint32
+crc32c(uint32 crc, const uint8 *bytes, size_t length)
+{
+	static uint32 table[256];
+	static int initialized;
+	if(!initialized) {
+		unsigned i, bit;
+		for(i = 0; i < 256; i++) {
+			uint32 value = i;
+			for(bit = 0; bit < 8; bit++)
+				value = (value >> 1) ^ (value & 1 ? 0x82f63b78U : 0);
+			table[i] = value;
+		}
+		initialized = 1;
+	}
+	while(length--) crc = table[(crc ^ *bytes++) & 255] ^ (crc >> 8);
+	return crc;
+}
+
+static uint32
+crc32c_le32(uint32 crc, uint32 value)
+{
+	uint8 bytes[4];
+	ext_put32(bytes, value);
+	return crc32c(crc, bytes, sizeof(bytes));
 }
 
 static void
