@@ -101,6 +101,20 @@ def large_file_import():
                  error=b"couldn't allocate a block")
 
 
+def future_timestamp():
+    Path("tree").mkdir()
+    future = Path("tree/future")
+    future.write_text("future data\n")
+    os.utime(future, (0x80000000, 0x80000000))
+    generate("-b", 64, "-N", 32, "-m", 0, "-f",
+             "-d", "tree", "out.img")
+    stat = debug("out.img", "stat /future")
+    assert b"Size: 12" in stat
+    # Some debugfs builds show this timestamp as 1901 with signed time_t.
+    assert re.search(rb"mtime: 0x80000000\b", stat)
+    check("out.img")
+
+
 def geometry():
     # These requests cannot hold their inode tables and reserved GDT blocks.
     # Previously they failed internally or silently grew past the requested size.
@@ -268,7 +282,7 @@ def tar_numeric():
 
 
 if __name__ == "__main__":
-    for test in (sparse_walk, large_file_import, geometry, tar_pipe, corrupt_groups, device_read_error,
+    for test in (sparse_walk, large_file_import, future_timestamp, geometry, tar_pipe, corrupt_groups, device_read_error,
                  revision_upgrade, numeric_options, verbose_output, tar_numeric):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()

@@ -10,6 +10,7 @@ AM_INIT_AUTOMAKE([foreign])
 AC_CONFIG_HEADER([config.h])
 
 AC_GNU_SOURCE
+AC_SYS_YEAR2038
 
 # Checks for programs.
 AC_PROG_CC
