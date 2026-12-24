@@ -621,14 +621,15 @@ gen_cleanup
 
 # Numbered device names with large indices used to be truncated by an
 # undersized buffer and a too-small snprintf size.
+# Cross into ten digits while keeping all fields within 32-bit unsigned long.
 echo "Testing device table large numbered indices"
 gen_setup
 mkdir -p "$test_dir/root/dev"
-printf '/dev/d c 600 0 0 1 0 9999999999 1 10000000001\n' > "$test_dir/devices"
+printf '/dev/d c 600 0 0 1 0 999999999 1 1000000001\n' > "$test_dir/devices"
 ./genext2fs -B 1024 -m 0 -N 64 -b 200 -f -d "$test_dir/root" -D "$test_dir/devices" "$test_img" > /dev/null 2>&1
 e2fsck -fn "$test_img"
-debugfs -R 'stat /dev/d9999999999' "$test_img" 2>/dev/null | grep -q 'Type: character'
-debugfs -R 'stat /dev/d10000000000' "$test_img" 2>/dev/null | grep -q 'Type: character'
+debugfs -R 'stat /dev/d999999999' "$test_img" 2>/dev/null | grep -q 'Type: character'
+debugfs -R 'stat /dev/d1000000000' "$test_img" 2>/dev/null | grep -q 'Type: character'
 echo "  device table large indices: PASS"
 gen_cleanup
 
