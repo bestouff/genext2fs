@@ -630,6 +630,8 @@ is_blk_empty(uint8 *b)
 #define EXT4_EXT_MAGIC                           0xf30a
 #define EXT4_EXT_MAX_DEPTH                       5
 
+/* Creation policy only: mapping is always selected by the inode flag. */
+static int ext4_profile;
 #define EXT3_FEATURE_COMPAT_HAS_JOURNAL		0x0004
 #define EXT2_FEATURE_COMPAT_RESIZE_INODE		0x0010
 
@@ -1801,6 +1803,196 @@ ext_init_inode(inode *node)
 	ext_header((uint8 *)node->i_block, 4, 0);
 }
 
+static void
+ext_check(const uint8 *p)
+{
+	if(ext_get16(p) != EXT4_EXT_MAGIC ||
+	   ext_get16(p + 2) > ext_get16(p + 4) ||
+	   ext_get16(p + 6) > EXT4_EXT_MAX_DEPTH)
+		error_msg_and_die("invalid internal extent tree");
+}
+
+static void
+ext_index(uint8 *entry, uint32 logical, uint32 physical)
+{
+	memset(entry, 0, 12);
+	ext_put32(entry, logical);
+	ext_put32(entry + 4, physical);
+}
+
+static uint32
+ext_alloc_node(filesystem *fs, uint32 nod, inode *node, unsigned depth)
+{
+	blk_info *bi;
+	uint32 physical = alloc_blk(fs, nod);
+	uint8 *p = get_blk(fs, physical, &bi);
+	ext_header(p, (BLOCKSIZE - 12) / 12, depth);
+	node->i_blocks += INOBLK;
+	put_blk(bi);
+	return physical;
+}
+
+/* Append a mapping on the right edge. A full node stays intact and returns a
+ * new sibling with one entry; its caller adds the index or propagates a split.
+ * This costs O(depth) cached block accesses, not a rebuild of existing runs. */
+static uint32
+ext_append(filesystem *fs, uint32 nod, inode *node, uint8 *p,
+	   uint32 logical, uint32 physical, uint32 *split_key)
+{
+	unsigned entries, depth;
+	uint32 sibling = 0, key = logical;
+	uint8 entry[12] = {0};
+	blk_info *bi;
+	uint8 *child;
+	ext_check(p);
+	entries = ext_get16(p + 2);
+	depth = ext_get16(p + 6);
+	if(depth) {
+		uint8 *last = p + 12 * entries;
+		if(!entries) error_msg_and_die("empty internal extent index");
+		child = get_blk(fs, ext_get32(last + 4), &bi);
+		sibling = ext_append(fs, nod, node, child, logical, physical, &key);
+		put_blk(bi);
+		if(!sibling) return 0;
+		ext_index(entry, key, sibling);
+	} else {
+		if(entries) {
+			uint8 *last = p + 12 * entries;
+			unsigned length = ext_get16(last + 4);
+			if(logical < (unsigned long long)ext_get32(last) + length)
+				error_msg_and_die("attempt to overwrite extent in inode %u", nod);
+			/* 0x8000 is initialized length 32768, not unwritten. */
+			if(length < 32768 && logical == ext_get32(last) + length &&
+			   physical == ext_get32(last + 8) + length) {
+				ext_put16(last + 4, length + 1);
+				return 0;
+			}
+		}
+		ext_put32(entry, logical);
+		ext_put16(entry + 4, 1);
+		ext_put32(entry + 8, physical);
+	}
+	if(entries < ext_get16(p + 4)) {
+		memcpy(p + 12 * (entries + 1), entry, 12);
+		ext_put16(p + 2, entries + 1);
+		return 0;
+	}
+	sibling = ext_alloc_node(fs, nod, node, depth);
+	child = get_blk(fs, sibling, &bi);
+	memcpy(child + 12, entry, 12);
+	ext_put16(child + 2, 1);
+	put_blk(bi);
+	*split_key = key;
+	return sibling;
+}
+
+static uint32
+ext_lookup(filesystem *fs, const uint8 *p, uint32 logical, uint32 *metadata)
+{
+	unsigned lo = 0, hi;
+	const uint8 *entry;
+	uint32 physical;
+	blk_info *bi;
+	ext_check(p);
+	hi = ext_get16(p + 2);
+	/* Upper bound finds the preceding run/index, including holes. */
+	while(lo < hi) {
+		unsigned mid = lo + (hi - lo) / 2;
+		if(ext_get32(p + 12 * (mid + 1)) <= logical) lo = mid + 1;
+		else hi = mid;
+	}
+	if(!lo) return 0;
+	entry = p + 12 * lo;
+	if(!ext_get16(p + 6)) {
+		uint32 offset = logical - ext_get32(entry);
+		return offset < ext_get16(entry + 4) ? ext_get32(entry + 8) + offset : 0;
+	}
+	if(logical == ext_get32(entry)) (*metadata)++;
+	p = get_blk(fs, ext_get32(entry + 4), &bi);
+	physical = ext_lookup(fs, p, logical, metadata);
+	put_blk(bi);
+	return physical;
+}
+
+/* Data are freed by the logical walker; release tree metadata afterwards so
+ * no subsequent lookup can observe a freed/reallocated node. */
+static void
+ext_free_metadata(filesystem *fs, const uint8 *p)
+{
+	unsigned i;
+	if(!ext_get16(p + 6)) return;
+	for(i = 0; i < ext_get16(p + 2); i++) {
+		uint32 physical = ext_get32(p + 12 * (i + 1) + 4);
+		blk_info *bi;
+		const uint8 *child = get_blk(fs, physical, &bi);
+		ext_free_metadata(fs, child);
+		put_blk(bi);
+		free_blk(fs, physical);
+	}
+}
+
+static uint32
+walk_extents(filesystem *fs, uint32 nod, inode *node, blockwalker *bw,
+	     int32 *create, uint32 hole)
+{
+	uint8 *root = (uint8 *)node->i_block;
+	unsigned long long size = node->i_size;
+	uint32 physical = 0;
+	uint32 before = node->i_blocks, acl_blocks = node->i_file_acl ? INOBLK : 0;
+	int extend = create && *create > 0;
+	int reduce = create && *create < 0;
+	if((node->i_mode & FM_IFMT) == FM_IFREG)
+		size |= (unsigned long long)node->i_dir_acl << 32;
+	if(before < acl_blocks || (before - acl_blocks) % INOBLK)
+		error_msg_and_die("invalid block count in inode %u", nod);
+	if(!extend && bw->logical >= size / BLOCKSIZE + (size % BLOCKSIZE != 0)) {
+		if(bw->bnum != (before - acl_blocks) / INOBLK)
+			error_msg_and_die("extent block count does not match size in inode %u", nod);
+		if(reduce) ext_free_metadata(fs, root);
+		return WALK_END;
+	}
+	if(bw->logical > UINT32_MAX)
+		error_msg_and_die("extent logical block exceeds 32-bit limit in inode %u", nod);
+	if(extend && !hole) {
+		uint32 sibling, key;
+		unsigned depth = ext_get16(root + 6);
+		/* One data block, up to six split siblings and a copied root. */
+		if(node->i_blocks > UINT32_MAX - 8 * INOBLK)
+			error_msg_and_die("too many blocks in inode %u", nod);
+		physical = alloc_blk(fs, nod);
+		node->i_blocks += INOBLK;
+		sibling = ext_append(fs, nod, node, root, bw->logical, physical, &key);
+		if(sibling) {
+			uint32 left;
+			uint8 *p;
+			blk_info *bi;
+			if(depth == EXT4_EXT_MAX_DEPTH)
+				error_msg_and_die("extent tree exceeds maximum depth 5 in inode %u", nod);
+			left = ext_alloc_node(fs, nod, node, depth);
+			p = get_blk(fs, left, &bi);
+			memcpy(p, root, sizeof(node->i_block));
+			ext_put16(p + 4, (BLOCKSIZE - 12) / 12);
+			put_blk(bi);
+			key = ext_get32(root + 12);
+			memset(root, 0, sizeof(node->i_block));
+			ext_header(root, 4, depth + 1);
+			ext_put16(root + 2, 2);
+			ext_index(root + 12, key, left);
+			p = get_blk(fs, sibling, &bi);
+			ext_index(root + 24, ext_get32(p + 12), sibling);
+			put_blk(bi);
+		}
+	} else if(!extend) {
+		physical = ext_lookup(fs, root, bw->logical, &bw->bnum);
+		if(reduce) free_blk(fs, physical);
+	}
+	if(extend) bw->bnum += (node->i_blocks - before) / INOBLK;
+	else if(physical) bw->bnum++;
+	bw->logical++;
+	if(extend) (*create)--;
+	return physical;
+}
+
 // initalize a blockwalker (iterator for blocks list)
 static inline void
 init_bw(blockwalker *bw)
@@ -1826,6 +2018,11 @@ walk_bw(filesystem *fs, uint32 nod, blockwalker *bw, int32 *create, uint32 hole)
 	nod_info *ni;
 
 	inod = get_nod(fs, nod, &ni);
+	if(inod->i_flags & EXT4_EXTENTS_FL) {
+		bk = walk_extents(fs, nod, inod, bw, create, hole);
+		put_nod(ni);
+		return bk;
+	}
 	acl_blocks = inod->i_file_acl ? INOBLK : 0;
 	if(inod->i_blocks < acl_blocks || (inod->i_blocks - acl_blocks) % INOBLK)
 		error_msg_and_die("invalid block count in inode %u", nod);
@@ -1935,6 +2132,8 @@ inode_pos_init(filesystem *fs, inode_pos *ipos, uint32 nod, int op,
 		ipos->inod->i_size = 0;
 		ipos->inod->i_dir_acl = 0;
 		memset(ipos->inod->i_block, 0, sizeof(ipos->inod->i_block));
+		if(ipos->inod->i_flags & EXT4_EXTENTS_FL)
+			ext_init_inode(ipos->inod);
 	}
 
 	if (endbw)
@@ -2198,6 +2397,9 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 	 * i_dtime/i_flags/i_file_acl are not inherited. */
 	memset(node, 0, sizeof(*node));
 	node->i_mode = mode;
+	if((fs->sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) &&
+	   ((mode & FM_IFMT) == FM_IFREG || (mode & FM_IFMT) == FM_IFDIR))
+		ext_init_inode(node);
 	add2dir(fs, parent_nod, nod, name);
 	switch(mode & FM_IFMT)
 	{
@@ -4325,6 +4527,10 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	put_gd(gi);
 	itab0 = get_nod(fs, EXT2_ROOT_INO, &ni);
 	itab0->i_mode = FM_IFDIR | FM_IRWXU | FM_IRGRP | FM_IROTH | FM_IXGRP | FM_IXOTH;
+	if(ext4_profile) {
+		fs->sb->s_feature_incompat |= EXT4_FEATURE_INCOMPAT_EXTENTS | EXT2_FEATURE_INCOMPAT_FILETYPE;
+		ext_init_inode(itab0);
+	}
 	set_inode_owner(itab0, 0, 0);
 	itab0->i_ctime = fs_timestamp;
 	itab0->i_mtime = fs_timestamp;

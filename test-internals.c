@@ -47,6 +47,81 @@ test_extent_encoding(void)
 	assert(node.i_block[0] == 0x12345678);
 }
 
+static void
+test_extent_length(void)
+{
+	inode node = {0};
+	uint8 *root = (uint8 *)node.i_block;
+	uint32 key = 0, i;
+	ext_init_inode(&node);
+	for(i = 0; i < 32769; i++)
+		assert(!ext_append(NULL, 0, &node, root, i, 0x123400 + i, &key));
+	assert(ext_get16(root + 2) == 2);
+	assert(ext_get16(root + 16) == 32768);
+	assert(ext_get32(root + 24) == 32768);
+	assert(ext_get16(root + 28) == 1);
+}
+
+static void
+test_extent_mutation(void)
+{
+	int swap;
+	for(swap = 0; swap <= 1; swap++) {
+		filesystem *fs;
+		inode_pos pos;
+		nod_info *ni;
+		inode *node;
+		uint32 nod, before, i, data_blocks, metadata;
+		blockwalker bw;
+		block data = get_workblk();
+		ext4_profile = 1;
+		fs = init_fs(4096, 32, 0, 0, 0, 0, swap, "-", 0);
+		nod = mknod_fs(fs, EXT2_ROOT_INO, "extent", FM_IFREG | 0644, 0, 0, 0, 0, 0, 0);
+		node = get_nod(fs, nod, &ni);
+		node->i_file_acl = alloc_blk(fs, nod);
+		node->i_blocks += INOBLK;
+		before = fs->sb->s_free_blocks_count;
+		put_nod(ni);
+		inode_pos_init(fs, &pos, nod, INODE_POS_EXTEND, NULL);
+		for(i = 0; i < 801; i++) {
+			int32 create = 1;
+			uint32 physical = walk_bw(fs, nod, &pos.bw, &create, i % 2 == 0);
+			assert((physical == 0) == (i % 2 == 0));
+		}
+		pos.inod->i_size = 801 * BLOCKSIZE;
+		assert(ext_get16((uint8 *)pos.inod->i_block + 6) == 2);
+		data_blocks = 400;
+		metadata = before - fs->sb->s_free_blocks_count - data_blocks;
+		assert(metadata > 4);
+		assert(pos.inod->i_blocks == (data_blocks + metadata + 1) * INOBLK);
+		inode_pos_finish(fs, &pos);
+		assert(!cache_flush(&fs->inodes));
+		/* Cache eviction/reload must not reinterpret the extent payload. */
+		init_bw(&bw);
+		for(i = 0; i < 801; i++)
+			assert((walk_bw(fs, nod, &bw, NULL, 0) == 0) == (i % 2 == 0));
+		assert(walk_bw(fs, nod, &bw, NULL, 0) == WALK_END);
+		inode_pos_init(fs, &pos, nod, INODE_POS_EXTEND, NULL);
+		assert(pos.bw.logical == 801);
+		memset(data, 0x45, BLOCKSIZE);
+		extend_inode_blk(fs, &pos, data, 1);
+		pos.inod->i_size += BLOCKSIZE;
+		inode_pos_finish(fs, &pos);
+		inode_pos_init(fs, &pos, nod, INODE_POS_TRUNCATE, NULL);
+		assert(fs->sb->s_free_blocks_count == before);
+		assert(pos.inod->i_blocks == INOBLK && !pos.inod->i_size);
+		assert(ext_get16((uint8 *)pos.inod->i_block + 2) == 0);
+		assert(ext_get16((uint8 *)pos.inod->i_block + 6) == 0);
+		extend_inode_blk(fs, &pos, data, 1);
+		pos.inod->i_size = BLOCKSIZE;
+		assert(pos.inod->i_blocks == 2 * INOBLK);
+		inode_pos_finish(fs, &pos);
+		finish_fs(fs);
+		free_fs(fs);
+		free_workblk(data);
+	}
+	ext4_profile = 0;
+}
 
 static ssize_t
 fixture_readlink(const char *path, char *buffer, size_t capacity)
@@ -260,6 +335,8 @@ main(int argc, char **argv)
 	}
 	test_xattr_swap();
 	test_extent_encoding();
+	test_extent_length();
+	test_extent_mutation();
 	test_finish_swap();
 	test_changed_link();
 	test_sparse_mutation();
