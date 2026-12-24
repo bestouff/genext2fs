@@ -2,7 +2,7 @@
 .\" First parameter, NAME, should be all caps
 .\" Second parameter, SECTION, should be 1-8, maybe w/ subsection
 .\" other parameters are allowed: see man(7), man(1)
-.TH GENEXT2FS 8 "December 23, 2026"
+.TH GENEXT2FS 8 "December 24, 2026"
 .\" Please adjust this date whenever revising the manpage.
 .\"
 .\" Some roff macros, for reference:
@@ -26,12 +26,17 @@ as a normal (non-root) user. It does not require you to mount
 the image file to copy files on it, nor does it require that
 you become the superuser to make device nodes.
 
+Ext2 remains the default. Use \fB-4\fP to create a fresh extent-based ext4
+image; add \fB-j\fP or \fB-J\fP if an internal journal is required.
+
 The filesystem is created either from scratch, or from an already existing
 one if specified by the \fB-x\fP option. Then each \fB-d\fP and \fB-D\fP
 option successively adds a "layer" to the image.
 
 The filesystem image is created in the file \fIoutput-image\fP. If not
 specified, it is sent to stdout.
+The \fB-D\fP and \fB-a\fP options read from standard input when their argument
+is a single hyphen; \fB-d\fP requires a directory.
 
 By default, the maximum number of inodes in the filesystem is the minimum
 number required to accommodate the initial contents.
@@ -40,6 +45,33 @@ minimal free inodes.
 If required, free inodes can be added by passing the relevant options.
 The filesystem image size in blocks can be minimised by trial and error.
 .SH OPTIONS
+.TP
+.BI "\-4, \-\-ext4"
+Create a new ext4 image with extent-mapped regular files and directories and
+directory file types enabled, 256-byte inodes, extended timestamps, and metadata
+checksums. Group descriptors remain 32 bytes. Symlinks, devices,
+the resize inode, and the optional journal retain their existing layouts.
+Ext4 inode records reserve 32 initialized extra bytes (EXTRA_ISIZE); ext2
+records remain 128 bytes. Inode-table sizing uses the selected record stride.
+Ext4 stores extended seconds and available source nanoseconds. Birthtime of
+created entries and active special inodes is the selected filesystem creation
+timestamp with zero nanoseconds, independent of host birthtime support.
+Inactive reserved inodes retain zero times.
+CRC32c protects superblocks and backups, group descriptors, allocation bitmaps,
+full inode records, linear directory blocks, external extent nodes, and
+external xattr blocks. Directory tails reserve 12 bytes per block during
+construction. These checksums detect metadata corruption, not file-content
+damage or malicious changes. Journaling remains optional, without journal
+checksum features. The profile does not enable 64BIT, GDT_CSUM, CSUM_SEED,
+FLEX_BG, directory indexing, or in-inode xattrs.
+Extent trees support depth 5 and initialized runs of at most 32768 blocks.
+Holes retain their logical positions without allocated data blocks.
+Existing image-size and special-file limits still apply.
+All input formats and existing creation options remain available. Automatic
+sizing conservatively budgets one extent per logical data block, including
+tree splits and group-boundary fragmentation. Ext4 loading and conversion
+are not supported: this option cannot be combined with \fB-x\fP, and
+\fB-x\fP rejects ext4 images.
 .TP
 .BI "\-x, \-\-starting\-image image"
 Use this image as a starting point.
@@ -87,9 +119,15 @@ Maximum number of inodes.
 .BI "\-L, \-\-volume\-label name"
 Set the volume label for the filesystem.
 .TP
+.BI "\-\-uuid UUID"
+Set a new ext2 or ext4 filesystem's UUID using 8-4-4-4-12 hexadecimal digits.
+The optional journal uses the same UUID. The default is an all-zero UUID for
+deterministic output. Cannot be combined with \fB-x\fP; \fB-U\fP still means
+squash ownership, not UUID selection.
+.TP
 .BI "\-i, \-\-bytes\-per\-inode ratio"
 Used to calculate the maximum number of inodes from the available blocks.
-The ratio must be greater than the 128-byte inode size. Automatic block
+The ratio must exceed the inode size (128 bytes for ext2, 256 for ext4). Automatic block
 sizing includes the inode tables required by this ratio.
 .TP
 .BI "\-m, \-\-reserved\-percentage N"
@@ -116,6 +154,22 @@ given Unix timestamp, including directory, tar, and device-table input.
 Also set creation timestamps of a new filesystem. Takes precedence over
 \fB-f\fP and SOURCE_DATE_EPOCH. Unlike \fB-f\fP, this normalizes imported mtimes.
 With \fB-x\fP, existing entries that are not updated retain their timestamps.
+Ext4 accepts 0 through 15032385535 (0x37fffffff) seconds, regardless of the
+order of \fB-4\fP and \fB-t\fP. Ext2 retains its existing 0 through 4294967295
+numeric range and raw 32-bit encoding; this does not promise interoperable
+ext2 inode dates beyond 2038. Ext4 source timestamps support -2147483648
+through 15032385535 seconds; out-of-range values are rejected.
+Seekable directory, device-table, and archive sources are checked during
+pre-counting before opening the output. A valid \fB-t\fP override replaces
+source dates and permits unnormalized out-of-range source timestamps.
+Normalization sets selected timestamps, including ext4 birthtime, to whole
+seconds with zero nanoseconds. Filesystem write/check/creation timestamps
+include their ext4 high bytes when needed.
+Without normalization, atime continues to mirror mtime; directory and device
+table ctime comes from the selected filesystem timestamp, while libarchive
+supplies archive ctime. Ext4 preserves available host mtime nanoseconds and
+libarchive ctime/mtime nanoseconds. Built-in tar timestamps have whole seconds.
+Neither \fB-f\fP nor SOURCE_DATE_EPOCH normalizes imported mtimes.
 .TP
 .BI "\-q, \-\-squash"
 Squash permissions and owners (same as -P -U).
@@ -149,7 +203,8 @@ directory entries too. Starting images that already use filetype retain it
 without this option. New images omit the feature by default.
 .TP
 .BI "\-j, \-\-journal"
-Create an internal ext3 journal. Select a default of 1024 through 32768
+Create an internal journal (ext3 by default, or ext4 with \fB-4\fP).
+Select a default of 1024 through 32768
 filesystem blocks according to image size. Automatic image sizing includes
 the journal and its indirect blocks. Cannot be combined with \fB-x\fP.
 .TP
@@ -157,8 +212,9 @@ the journal and its indirect blocks. Cannot be combined with \fB-x\fP.
 Create a journal with this many filesystem blocks (implies \fB-j\fP).
 The journal must contain at least 1024 blocks, occupy less than 2 GiB,
 and fit within half the image. Journal blocks are allocated even with \fB-z\fP.
-Clean journaled images can be used with \fB-x\fP; images requiring journal
-recovery must first be recovered with e2fsck.
+Compatible clean ext3/legacy journaled images can be used with \fB-x\fP;
+ext4 starting images remain unsupported. Images requiring journal recovery
+must first be recovered with e2fsck.
 .TP
 .BI "\-R, \-\-resize\-reserve blocks"
 Reserve this many group-descriptor-table blocks in each group containing a

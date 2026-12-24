@@ -2,7 +2,7 @@
 # Process this file with autoconf to produce a configure script.
 
 AC_PREREQ(2.59)
-AC_INIT([genext2fs], [1.7.5])
+AC_INIT([genext2fs], [2.0.0-alpha])
 AC_CONFIG_SRCDIR([genext2fs.c])
 AC_CONFIG_MACRO_DIRS([m4])
 
@@ -31,6 +31,7 @@ AC_C_INLINE
 AC_CHECK_TYPE(size_t, unsigned)
 AC_CHECK_TYPE(ssize_t, signed)
 AC_CHECK_MEMBERS([struct stat.st_rdev])
+AC_CHECK_MEMBERS([struct stat.st_mtim.tv_nsec, struct stat.st_mtimespec.tv_nsec])
 
 # Checks for library functions.
 AC_CHECK_FUNCS([getopt_long getline strtof llistxattr lgetxattr])

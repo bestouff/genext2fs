@@ -161,6 +161,7 @@
 #include "cache.h"
 
 #define MIN(a, b) ((a) > (b) ? (b) : (a))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 
 #define FSLAYER_DIR   0
 #define FSLAYER_TABLE 1
@@ -221,7 +222,7 @@ typedef unsigned int uint32;
 
 static uint32 blocksize = 1024;
 static int normalize_time = 0;
-static uint32 normalized_time;
+static long long normalized_time;
 static int force_uid = 0, force_gid = 0;
 static uint32 fixed_uid, fixed_gid;
 
@@ -625,6 +626,23 @@ is_blk_empty(uint8 *b)
 #define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	0x0002
 #define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
 #define EXT2_FEATURE_INCOMPAT_FILETYPE		0x0002
+#define EXT4_FEATURE_INCOMPAT_EXTENTS             0x0040
+#define EXT4_EXTENTS_FL                          0x00080000
+#define EXT4_EXT_MAGIC                           0xf30a
+#define EXT4_EXT_MAX_DEPTH                       5
+#define EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE       0x0040
+#define EXT4_INODE_SIZE                          256
+#define EXT4_TIME_MIN                            (-2147483647LL - 1)
+#define EXT4_TIME_MAX                            0x37fffffffLL
+#define EXT4_FEATURE_RO_COMPAT_METADATA_CSUM     0x0400
+#define EXT4_INODE_CHECKSUM_LO                   0x7c
+#define EXT4_SUPER_CHECKSUM                      0x3fc
+#define EXT4_DIR_TAIL_SIZE                       12
+#define EXT4_FT_DIR_CSUM                         0xde
+
+/* Creation policy only: mapping is always selected by the inode flag. */
+static int ext4_profile;
+static uint8 creation_uuid[16];
 #define EXT3_FEATURE_COMPAT_HAS_JOURNAL		0x0004
 #define EXT2_FEATURE_COMPAT_RESIZE_INODE		0x0010
 
@@ -653,7 +671,8 @@ struct ext2_xattr_header {
 	uint32 h_refcount;
 	uint32 h_blocks;
 	uint32 h_hash;
-	uint32 h_reserved[4];
+	uint32 h_checksum;
+	uint32 h_reserved[3];
 };
 
 struct ext2_xattr_entry {
@@ -673,14 +692,19 @@ struct ext2_xattr_entry {
 	udecl16(bg_free_blocks_count)  /* Free blocks in the group */ \
 	udecl16(bg_free_inodes_count)  /* Free inodes in the group */ \
 	udecl16(bg_used_dirs_count)    /* Number of directories in the group */ \
-	udecl16(bg_pad)
+	udecl16(bg_flags) \
+	udecl32(bg_exclude_bitmap_lo) \
+	udecl16(bg_block_bitmap_csum_lo) \
+	udecl16(bg_inode_bitmap_csum_lo) \
+	udecl16(bg_itable_unused_lo) \
+	udecl16(bg_checksum)
 
 #define inode_decl \
 	udecl16(i_mode)                /* Entry type and file mode */ \
 	udecl16(i_uid)                 /* User id */ \
 	udecl32(i_size)                /* File/dir size in bytes */ \
 	udecl32(i_atime)               /* Last access time */ \
-	udecl32(i_ctime)               /* Creation time */ \
+	udecl32(i_ctime)               /* Inode change time */ \
 	udecl32(i_mtime)               /* Last modification time */ \
 	udecl32(i_dtime)               /* Deletion time */ \
 	udecl16(i_gid)                 /* Group id */ \
@@ -723,7 +747,6 @@ typedef struct
 typedef struct
 {
 	groupdescriptor_decl
-	uint32 bg_reserved[3];
 } groupdescriptor;
 
 typedef struct
@@ -732,10 +755,25 @@ typedef struct
 	uint32 i_reserved2[1];
 } inode;
 
+/* Layout of the initialized extra area, following the fixed 128-byte prefix.
+ * These fields remain little-endian in the backing record, not host scalars. */
+typedef struct {
+	uint16 i_extra_isize, i_checksum_hi;
+	uint32 i_ctime_extra, i_mtime_extra, i_atime_extra;
+	uint32 i_crtime, i_crtime_extra, i_version_hi, i_projid;
+} inode_extra;
+
 typedef struct
 {
 	directory_decl
 } directory;
+
+typedef struct {
+	uint32 reserved_zero1;
+	uint16 rec_len;
+	uint8 reserved_zero2, file_type;
+	uint32 checksum;
+} directory_tail;
 
 typedef uint8 *block;
 
@@ -781,6 +819,7 @@ typedef struct
 	struct hdlinks_s hdlinks;
 
 	int holes;
+	long long timestamp; /* Selected creation time; also the ext4 birthtime. */
 
 	listcache blks;
 	listcache gds;
@@ -828,11 +867,18 @@ swap_gd(groupdescriptor *gd)
 }
 
 static void
-swap_nod(inode *nod)
+swap_nod(inode *nod, int to_disk)
 {
+	uint8 payload[sizeof(nod->i_block)];
+	uint32 flags = to_disk ? nod->i_flags : swab32(nod->i_flags);
+	if(flags & EXT4_EXTENTS_FL)
+		memcpy(payload, nod->i_block, sizeof(payload));
 #define this nod
 	inode_decl
 #undef this
+	/* Extent roots mix 16- and 32-bit fields and stay disk-endian. */
+	if(flags & EXT4_EXTENTS_FL)
+		memcpy(nod->i_block, payload, sizeof(payload));
 }
 
 static void
@@ -862,6 +908,7 @@ swap_xattr(block b)
 	hdr->h_refcount = swab32(hdr->h_refcount);
 	hdr->h_blocks = swab32(hdr->h_blocks);
 	hdr->h_hash = swab32(hdr->h_hash);
+	hdr->h_checksum = swab32(hdr->h_checksum);
 
 	while(offset <= BLOCKSIZE - sizeof(uint32)) {
 		struct ext2_xattr_entry *entry;
@@ -1295,12 +1342,25 @@ inode_freed(cache_link *elem)
 	nod_info *ni = container_of(elem, nod_info, link);
 
 	if (ni->fs->swapit)
-		swap_nod(ni->itab);
+		swap_nod(ni->itab, 1);
 	put_blk(ni->bi);
 	free(ni);
 }
 
-#define INODES_PER_BLOCK (BLOCKSIZE / sizeof(inode))
+static unsigned
+inode_record_size(filesystem *fs)
+{
+	return fs->sb->s_rev_level ? fs->sb->s_inode_size : EXT2_GOOD_OLD_INODE_SIZE;
+}
+
+static unsigned
+creation_inode_size(void)
+{
+	return ext4_profile ? EXT4_INODE_SIZE : EXT2_GOOD_OLD_INODE_SIZE;
+}
+
+#define INODES_PER_BLOCK(fs) (BLOCKSIZE / inode_record_size(fs))
+#define EXTRA_OFFSET(field) (sizeof(inode) + offsetof(inode_extra, field))
 
 // Return a given inode from a filesystem.  Make sure to call
 // put_nod when you are done with it.
@@ -1331,17 +1391,17 @@ get_nod(filesystem *fs, uint32 nod, nod_info **rni)
 	cache_add(&fs->inodes, &ni->link);
 
 	offset = GRP_IBM_OFFSET(fs,nod) - 1;
-	boffset = offset / INODES_PER_BLOCK;
-	offset %= INODES_PER_BLOCK;
+	boffset = offset / INODES_PER_BLOCK(fs);
+	offset %= INODES_PER_BLOCK(fs);
 	grp = GRP_GROUP_OF_INODE(fs,nod);
 	gd = get_gd(fs, grp, &gi);
 	if(gd->bg_inode_table >= fs->sb->s_blocks_count ||
 	   boffset >= fs->sb->s_blocks_count - gd->bg_inode_table)
 		error_msg_and_die("inode table out of range in group %u", grp);
 	ni->b = get_blk(fs, gd->bg_inode_table + boffset, &ni->bi);
-	ni->itab = ((inode *) ni->b) + offset;
+	ni->itab = (inode *)(ni->b + offset * inode_record_size(fs));
 	if (fs->swapit)
-		swap_nod(ni->itab);
+		swap_nod(ni->itab, 0);
 	put_gd(gi);
  out:
 	*rni = ni;
@@ -1372,6 +1432,32 @@ typedef struct
 	int need_flush;
 } dirwalker;
 
+static unsigned
+directory_data_size(filesystem *fs)
+{
+	return BLOCKSIZE - (fs->sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM ? EXT4_DIR_TAIL_SIZE : 0);
+}
+
+static void
+init_directory_tail(filesystem *fs, uint8 *buffer)
+{
+	if(directory_data_size(fs) != BLOCKSIZE) {
+		uint8 *tail = buffer + directory_data_size(fs);
+		memset(tail, 0, EXT4_DIR_TAIL_SIZE);
+		tail[4] = EXT4_DIR_TAIL_SIZE; /* little-endian rec_len = 12 */
+		tail[7] = EXT4_FT_DIR_CSUM;
+	}
+}
+
+static void
+init_empty_directory_block(filesystem *fs, uint8 *buffer)
+{
+	unsigned usable = directory_data_size(fs);
+	memset(buffer, 0, BLOCKSIZE);
+	((directory *)buffer)->d_rec_len = fs->swapit ? swab16(usable) : usable;
+	init_directory_tail(fs, buffer);
+}
+
 // Check that the current directory entry fits in the block, has a valid
 // record length and name length, so a corrupt -x image cannot make a walker
 // read past the block or loop forever on d_rec_len == 0.
@@ -1379,9 +1465,11 @@ static inline void
 check_dir_entry(const dirwalker *dw)
 {
 	uint32 off = (uint32)(dw->last_d - dw->b);
-	if (dw->d.d_rec_len < sizeof(directory) ||
+	unsigned usable = directory_data_size(dw->fs);
+	if (off > usable - sizeof(directory) ||
+	    dw->d.d_rec_len < sizeof(directory) ||
 	    (dw->d.d_rec_len & 3) != 0 ||
-	    dw->d.d_rec_len > BLOCKSIZE - off ||
+	    dw->d.d_rec_len > usable - off ||
 	    dw->d.d_name_len > dw->d.d_rec_len - sizeof(directory))
 		error_msg_and_die("corrupt directory entry in block %u", dw->nod);
 }
@@ -1421,7 +1509,7 @@ next_dir(dirwalker *dw)
 		memcpy(dw->last_d, &dw->d, sizeof(directory));
 	}
 
-	if (next_d - dw->b > BLOCKSIZE - sizeof(directory)) {
+	if (next_d - dw->b > directory_data_size(dw->fs) - sizeof(directory)) {
 		// no more directories in block b
 		dw->need_flush = 0;
 		return NULL;
@@ -1487,7 +1575,8 @@ new_dir(filesystem *fs, uint32 dnod, const char *name, int nlen, dirwalker *dw)
 	d = &dw->d;
 	d->d_inode = dnod;
 	d->d_file_type = inode_file_type(fs, dnod);
-	d->d_rec_len = BLOCKSIZE;
+	d->d_rec_len = directory_data_size(fs);
+	init_directory_tail(fs, dw->b);
 	d->d_name_len = nlen;
 	strncpy(((char *) dw->last_d) + sizeof(directory), name, nlen);
 	return d;
@@ -1743,6 +1832,365 @@ print_bm(block b, uint32 max)
 		printf("\n");
 }
 
+/* Extent headers, leaves and indices are all 12 bytes. Keep their mixed-width
+ * payload raw little-endian, both in i_block and in the ordinary block cache.
+ * No blkmap cache view may be taken of an external extent node. */
+static uint16
+ext_get16(const uint8 *p)
+{
+	return (uint16)p[0] | (uint16)p[1] << 8;
+}
+
+static uint32
+ext_get32(const uint8 *p)
+{
+	return (uint32)ext_get16(p) | (uint32)ext_get16(p + 2) << 16;
+}
+
+static void
+ext_put16(uint8 *p, uint16 value)
+{
+	p[0] = value;
+	p[1] = value >> 8;
+}
+
+static void
+ext_put32(uint8 *p, uint32 value)
+{
+	ext_put16(p, value);
+	ext_put16(p + 2, value >> 16);
+}
+
+/* Reflected Castagnoli CRC, ext4's running-state convention: no final xor.
+ * A small portable table avoids CPU-specific instructions and dependencies. */
+static uint32
+crc32c(uint32 crc, const uint8 *bytes, size_t length)
+{
+	static uint32 table[256];
+	static int initialized;
+	if(!initialized) {
+		unsigned i, bit;
+		for(i = 0; i < 256; i++) {
+			uint32 value = i;
+			for(bit = 0; bit < 8; bit++)
+				value = (value >> 1) ^ (value & 1 ? 0x82f63b78U : 0);
+			table[i] = value;
+		}
+		initialized = 1;
+	}
+	while(length--) crc = table[(crc ^ *bytes++) & 255] ^ (crc >> 8);
+	return crc;
+}
+
+static uint32
+crc32c_le32(uint32 crc, uint32 value)
+{
+	uint8 bytes[4];
+	ext_put32(bytes, value);
+	return crc32c(crc, bytes, sizeof(bytes));
+}
+
+static void
+ext_header(uint8 *p, unsigned capacity, unsigned depth)
+{
+	memset(p, 0, 12);
+	ext_put16(p, EXT4_EXT_MAGIC);
+	ext_put16(p + 4, capacity);
+	ext_put16(p + 6, depth);
+}
+
+static void
+ext_init_inode(inode *node)
+{
+	node->i_flags |= EXT4_EXTENTS_FL;
+	memset(node->i_block, 0, sizeof(node->i_block));
+	ext_header((uint8 *)node->i_block, 4, 0);
+}
+
+static void
+init_inode_record(filesystem *fs, inode *node)
+{
+	memset(node, 0, inode_record_size(fs));
+	if(inode_record_size(fs) >= sizeof(inode) + sizeof(inode_extra))
+		ext_put16((uint8 *)node + EXTRA_OFFSET(i_extra_isize), sizeof(inode_extra));
+}
+
+static void
+check_inode_seconds(long long seconds)
+{
+	if(seconds < EXT4_TIME_MIN || seconds > EXT4_TIME_MAX)
+		error_msg_and_die("inode timestamp %lld outside ext4 range %lld..%lld",
+				  seconds, EXT4_TIME_MIN, EXT4_TIME_MAX);
+}
+
+/* Match population's effective times during seekable-input pre-counting.
+ * Normalization replaces source values, so rejected source dates must not
+ * prevent a valid -t import. No output has been opened in this pass. */
+static void
+check_source_times(long long ctime, long long mtime, long ctime_nsec, long mtime_nsec)
+{
+	if(!ext4_profile || normalize_time) return;
+	check_inode_seconds(ctime);
+	check_inode_seconds(mtime);
+	if(ctime_nsec < 0 || ctime_nsec > 999999999 || mtime_nsec < 0 || mtime_nsec > 999999999)
+		error_msg_and_die("invalid source timestamp nanoseconds");
+}
+
+/* Decode the low word as signed seconds before deriving the two epoch bits.
+ * Avoid relying on implementation-defined unsigned-to-signed conversions. */
+static uint32
+inode_time(filesystem *fs, inode *node, long long seconds, long nanoseconds,
+	   unsigned extra_offset)
+{
+	uint32 low = (uint32)seconds;
+	if(inode_record_size(fs) > sizeof(inode)) {
+		long long base = low >= 0x80000000U ? (long long)low - 0x100000000LL : low;
+		uint32 epoch;
+		check_inode_seconds(seconds);
+		if(nanoseconds < 0 || nanoseconds > 999999999)
+			error_msg_and_die("invalid inode timestamp nanoseconds %ld", nanoseconds);
+		epoch = (seconds - base) / 0x100000000LL;
+		ext_put32((uint8 *)node + extra_offset, (uint32)nanoseconds << 2 | epoch);
+	}
+	return low;
+}
+
+static void
+set_inode_times(filesystem *fs, inode *node, long long ctime, long long mtime)
+{
+	if(normalize_time) ctime = mtime = normalized_time;
+	node->i_atime = inode_time(fs, node, mtime, 0, EXTRA_OFFSET(i_atime_extra));
+	node->i_ctime = inode_time(fs, node, ctime, 0, EXTRA_OFFSET(i_ctime_extra));
+	node->i_mtime = inode_time(fs, node, mtime, 0, EXTRA_OFFSET(i_mtime_extra));
+	if(inode_record_size(fs) > sizeof(inode)) {
+		uint32 birth = inode_time(fs, node, fs->timestamp, 0, EXTRA_OFFSET(i_crtime_extra));
+		ext_put32((uint8 *)node + EXTRA_OFFSET(i_crtime), birth);
+	}
+}
+
+/* Seconds have already been encoded by mknod_fs. Preserve their epoch bits;
+ * atime continues to mirror mtime rather than importing a new atime policy. */
+static void
+set_inode_nanos(filesystem *fs, uint32 nod, long ctime_nsec, long mtime_nsec)
+{
+	nod_info *ni;
+	inode *node;
+	unsigned offsets[] = {EXTRA_OFFSET(i_atime_extra), EXTRA_OFFSET(i_ctime_extra), EXTRA_OFFSET(i_mtime_extra)};
+	long nanos[] = {mtime_nsec, ctime_nsec, mtime_nsec};
+	unsigned i;
+	if(normalize_time || inode_record_size(fs) == sizeof(inode)) return;
+	node = get_nod(fs, nod, &ni);
+	for(i = 0; i < 3; i++) {
+		uint8 *p = (uint8 *)node + offsets[i];
+		if(nanos[i] < 0 || nanos[i] > 999999999)
+			error_msg_and_die("invalid inode timestamp nanoseconds %ld", nanos[i]);
+		ext_put32(p, (uint32)nanos[i] << 2 | (ext_get32(p) & 3));
+	}
+	put_nod(ni);
+}
+
+static long
+stat_mtime_nsec(const struct stat *st)
+{
+#if HAVE_STRUCT_STAT_ST_MTIM_TV_NSEC
+	return st->st_mtim.tv_nsec;
+#elif HAVE_STRUCT_STAT_ST_MTIMESPEC_TV_NSEC
+	return st->st_mtimespec.tv_nsec;
+#else
+	return 0;
+#endif
+}
+
+static void
+ext_check(const uint8 *p)
+{
+	if(ext_get16(p) != EXT4_EXT_MAGIC ||
+	   ext_get16(p + 2) > ext_get16(p + 4) ||
+	   ext_get16(p + 6) > EXT4_EXT_MAX_DEPTH)
+		error_msg_and_die("invalid internal extent tree");
+}
+
+static void
+ext_index(uint8 *entry, uint32 logical, uint32 physical)
+{
+	memset(entry, 0, 12);
+	ext_put32(entry, logical);
+	ext_put32(entry + 4, physical);
+}
+
+static uint32
+ext_alloc_node(filesystem *fs, uint32 nod, inode *node, unsigned depth)
+{
+	blk_info *bi;
+	uint32 physical = alloc_blk(fs, nod);
+	uint8 *p = get_blk(fs, physical, &bi);
+	ext_header(p, (BLOCKSIZE - 12) / 12, depth);
+	node->i_blocks += INOBLK;
+	put_blk(bi);
+	return physical;
+}
+
+/* Append a mapping on the right edge. A full node stays intact and returns a
+ * new sibling with one entry; its caller adds the index or propagates a split.
+ * This costs O(depth) cached block accesses, not a rebuild of existing runs. */
+static uint32
+ext_append(filesystem *fs, uint32 nod, inode *node, uint8 *p,
+	   uint32 logical, uint32 physical, uint32 *split_key)
+{
+	unsigned entries, depth;
+	uint32 sibling = 0, key = logical;
+	uint8 entry[12] = {0};
+	blk_info *bi;
+	uint8 *child;
+	ext_check(p);
+	entries = ext_get16(p + 2);
+	depth = ext_get16(p + 6);
+	if(depth) {
+		uint8 *last = p + 12 * entries;
+		if(!entries) error_msg_and_die("empty internal extent index");
+		child = get_blk(fs, ext_get32(last + 4), &bi);
+		sibling = ext_append(fs, nod, node, child, logical, physical, &key);
+		put_blk(bi);
+		if(!sibling) return 0;
+		ext_index(entry, key, sibling);
+	} else {
+		if(entries) {
+			uint8 *last = p + 12 * entries;
+			unsigned length = ext_get16(last + 4);
+			if(logical < (unsigned long long)ext_get32(last) + length)
+				error_msg_and_die("attempt to overwrite extent in inode %u", nod);
+			/* 0x8000 is initialized length 32768, not unwritten. */
+			if(length < 32768 && logical == ext_get32(last) + length &&
+			   physical == ext_get32(last + 8) + length) {
+				ext_put16(last + 4, length + 1);
+				return 0;
+			}
+		}
+		ext_put32(entry, logical);
+		ext_put16(entry + 4, 1);
+		ext_put32(entry + 8, physical);
+	}
+	if(entries < ext_get16(p + 4)) {
+		memcpy(p + 12 * (entries + 1), entry, 12);
+		ext_put16(p + 2, entries + 1);
+		return 0;
+	}
+	sibling = ext_alloc_node(fs, nod, node, depth);
+	child = get_blk(fs, sibling, &bi);
+	memcpy(child + 12, entry, 12);
+	ext_put16(child + 2, 1);
+	put_blk(bi);
+	*split_key = key;
+	return sibling;
+}
+
+static uint32
+ext_lookup(filesystem *fs, const uint8 *p, uint32 logical, uint32 *metadata)
+{
+	unsigned lo = 0, hi;
+	const uint8 *entry;
+	uint32 physical;
+	blk_info *bi;
+	ext_check(p);
+	hi = ext_get16(p + 2);
+	/* Upper bound finds the preceding run/index, including holes. */
+	while(lo < hi) {
+		unsigned mid = lo + (hi - lo) / 2;
+		if(ext_get32(p + 12 * (mid + 1)) <= logical) lo = mid + 1;
+		else hi = mid;
+	}
+	if(!lo) return 0;
+	entry = p + 12 * lo;
+	if(!ext_get16(p + 6)) {
+		uint32 offset = logical - ext_get32(entry);
+		return offset < ext_get16(entry + 4) ? ext_get32(entry + 8) + offset : 0;
+	}
+	if(logical == ext_get32(entry)) (*metadata)++;
+	p = get_blk(fs, ext_get32(entry + 4), &bi);
+	physical = ext_lookup(fs, p, logical, metadata);
+	put_blk(bi);
+	return physical;
+}
+
+/* Data are freed by the logical walker; release tree metadata afterwards so
+ * no subsequent lookup can observe a freed/reallocated node. */
+static void
+ext_free_metadata(filesystem *fs, const uint8 *p)
+{
+	unsigned i;
+	if(!ext_get16(p + 6)) return;
+	for(i = 0; i < ext_get16(p + 2); i++) {
+		uint32 physical = ext_get32(p + 12 * (i + 1) + 4);
+		blk_info *bi;
+		const uint8 *child = get_blk(fs, physical, &bi);
+		ext_free_metadata(fs, child);
+		put_blk(bi);
+		free_blk(fs, physical);
+	}
+}
+
+static uint32
+walk_extents(filesystem *fs, uint32 nod, inode *node, blockwalker *bw,
+	     int32 *create, uint32 hole)
+{
+	uint8 *root = (uint8 *)node->i_block;
+	unsigned long long size = node->i_size;
+	uint32 physical = 0;
+	uint32 before = node->i_blocks, acl_blocks = node->i_file_acl ? INOBLK : 0;
+	int extend = create && *create > 0;
+	int reduce = create && *create < 0;
+	if((node->i_mode & FM_IFMT) == FM_IFREG)
+		size |= (unsigned long long)node->i_dir_acl << 32;
+	if(before < acl_blocks || (before - acl_blocks) % INOBLK)
+		error_msg_and_die("invalid block count in inode %u", nod);
+	if(!extend && bw->logical >= size / BLOCKSIZE + (size % BLOCKSIZE != 0)) {
+		if(bw->bnum != (before - acl_blocks) / INOBLK)
+			error_msg_and_die("extent block count does not match size in inode %u", nod);
+		if(reduce) ext_free_metadata(fs, root);
+		return WALK_END;
+	}
+	if(bw->logical > UINT32_MAX)
+		error_msg_and_die("extent logical block exceeds 32-bit limit in inode %u", nod);
+	if(extend && !hole) {
+		uint32 sibling, key;
+		unsigned depth = ext_get16(root + 6);
+		/* One data block, up to six split siblings and a copied root. */
+		if(node->i_blocks > UINT32_MAX - 8 * INOBLK)
+			error_msg_and_die("too many blocks in inode %u", nod);
+		physical = alloc_blk(fs, nod);
+		node->i_blocks += INOBLK;
+		sibling = ext_append(fs, nod, node, root, bw->logical, physical, &key);
+		if(sibling) {
+			uint32 left;
+			uint8 *p;
+			blk_info *bi;
+			if(depth == EXT4_EXT_MAX_DEPTH)
+				error_msg_and_die("extent tree exceeds maximum depth 5 in inode %u", nod);
+			left = ext_alloc_node(fs, nod, node, depth);
+			p = get_blk(fs, left, &bi);
+			memcpy(p, root, sizeof(node->i_block));
+			ext_put16(p + 4, (BLOCKSIZE - 12) / 12);
+			put_blk(bi);
+			key = ext_get32(root + 12);
+			memset(root, 0, sizeof(node->i_block));
+			ext_header(root, 4, depth + 1);
+			ext_put16(root + 2, 2);
+			ext_index(root + 12, key, left);
+			p = get_blk(fs, sibling, &bi);
+			ext_index(root + 24, ext_get32(p + 12), sibling);
+			put_blk(bi);
+		}
+	} else if(!extend) {
+		physical = ext_lookup(fs, root, bw->logical, &bw->bnum);
+		if(reduce) free_blk(fs, physical);
+	}
+	if(extend) bw->bnum += (node->i_blocks - before) / INOBLK;
+	else if(physical) bw->bnum++;
+	bw->logical++;
+	if(extend) (*create)--;
+	return physical;
+}
+
 // initalize a blockwalker (iterator for blocks list)
 static inline void
 init_bw(blockwalker *bw)
@@ -1768,6 +2216,11 @@ walk_bw(filesystem *fs, uint32 nod, blockwalker *bw, int32 *create, uint32 hole)
 	nod_info *ni;
 
 	inod = get_nod(fs, nod, &ni);
+	if(inod->i_flags & EXT4_EXTENTS_FL) {
+		bk = walk_extents(fs, nod, inod, bw, create, hole);
+		put_nod(ni);
+		return bk;
+	}
 	acl_blocks = inod->i_file_acl ? INOBLK : 0;
 	if(inod->i_blocks < acl_blocks || (inod->i_blocks - acl_blocks) % INOBLK)
 		error_msg_and_die("invalid block count in inode %u", nod);
@@ -1877,6 +2330,8 @@ inode_pos_init(filesystem *fs, inode_pos *ipos, uint32 nod, int op,
 		ipos->inod->i_size = 0;
 		ipos->inod->i_dir_acl = 0;
 		memset(ipos->inod->i_block, 0, sizeof(ipos->inod->i_block));
+		if(ipos->inod->i_flags & EXT4_EXTENTS_FL)
+			ext_init_inode(ipos->inod);
 	}
 
 	if (endbw)
@@ -1957,7 +2412,7 @@ add2dir(filesystem *fs, uint32 dnod, uint32 nod, const char* name)
 		error_msg_and_die("bad name '%s' (contains a slash)", name);
 	nlen = strlen(name);
 	reclen = sizeof(directory) + rndup(nlen, 4);
-	if(nlen > 255 || reclen > BLOCKSIZE)
+	if(nlen > 255 || reclen > directory_data_size(fs))
 		error_msg_and_die("bad name '%s' (too long)", name);
 	node = get_nod(fs, nod, &ni);
 	if(node->i_links_count >= EXT2_LINK_MAX)
@@ -2120,13 +2575,13 @@ chmod_fs(filesystem *fs, uint32 nod, uint16 mode, uint32 uid, uint32 gid)
 	node->i_mode = (node->i_mode & ~FM_IMASK) | (mode & FM_IMASK);
 	set_inode_owner(node, uid, gid);
 	if(normalize_time)
-		node->i_atime = node->i_ctime = node->i_mtime = normalized_time;
+		set_inode_times(fs, node, normalized_time, normalized_time);
 	put_nod(ni);
 }
 
 // create a simple inode
 static uint32
-mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint32 uid, uint32 gid, uint32 major, uint32 minor, uint32 ctime, uint32 mtime)
+mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint32 uid, uint32 gid, uint32 major, uint32 minor, long long ctime, long long mtime)
 {
 	uint32 nod;
 	inode *node;
@@ -2138,8 +2593,11 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 	/* alloc_nod() can hand out an inode that was used in a starting
 	 * image; clear it so stale i_links_count/i_size/i_block[]/i_blocks/
 	 * i_dtime/i_flags/i_file_acl are not inherited. */
-	memset(node, 0, sizeof(*node));
+	init_inode_record(fs, node);
 	node->i_mode = mode;
+	if((fs->sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) &&
+	   ((mode & FM_IFMT) == FM_IFREG || (mode & FM_IFMT) == FM_IFDIR))
+		ext_init_inode(node);
 	add2dir(fs, parent_nod, nod, name);
 	switch(mode & FM_IFMT)
 	{
@@ -2169,11 +2627,7 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 		break;
 	}
 	set_inode_owner(node, uid, gid);
-	if(normalize_time)
-		ctime = mtime = normalized_time;
-	node->i_atime = mtime;
-	node->i_ctime = ctime;
-	node->i_mtime = mtime;
+	set_inode_times(fs, node, ctime, mtime);
 	put_nod(ni);
 	return nod;
 }
@@ -2181,14 +2635,14 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 // make a full-fledged directory (i.e. with "." & "..")
 static inline uint32
 mkdir_fs(filesystem *fs, uint32 parent_nod, const char *name, uint32 mode,
-	uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
+	uid_t uid, gid_t gid, long long ctime, long long mtime)
 {
 	return mknod_fs(fs, parent_nod, name, mode|FM_IFDIR, uid, gid, 0, 0, ctime, mtime);
 }
 
 // mkdir -p: create all intermediate directories along a path
 static uint32
-mkdirp_fs(filesystem *fs, uint32 root_nod, const char *path, uint32 fs_timestamp)
+mkdirp_fs(filesystem *fs, uint32 root_nod, const char *path, long long fs_timestamp)
 {
 	char *p, *n, *n2 = xstrdup(path);
 	uint32 nod = root_nod;
@@ -2233,7 +2687,7 @@ swab32_into(uint32 *dst, uint8 *src, size_t n)
 
 // make a symlink
 static uint32
-mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, const uint8 *b, uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
+mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, const uint8 *b, uid_t uid, gid_t gid, long long ctime, long long mtime)
 {
 	uint32 nod = mknod_fs(fs, parent_nod, name, FM_IFLNK | FM_IRWXU | FM_IRWXG | FM_IRWXO, uid, gid, 0, 0, ctime, mtime);
 	nod_info *ni;
@@ -2277,6 +2731,7 @@ mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, cons
 static void
 fs_upgrade_rev1(filesystem *fs)
 {
+	if(fs->sb->s_rev_level) return;
 	fs->sb->s_rev_level = 1;
 	fs->sb->s_first_ino = EXT2_GOOD_OLD_FIRST_INO;
 	fs->sb->s_inode_size = EXT2_GOOD_OLD_INODE_SIZE;
@@ -2603,7 +3058,7 @@ off_t la_read(filesystem *fs, inode_pos *ipos, off_t s /* ignored */, void *data
 
 // make a file from a FILE*
 static uint32
-mkfile_fs(filesystem *fs, uint32 parent_nod, const char *name, uint32 mode, file_read_cb read_cb, void *data, off_t size, uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
+mkfile_fs(filesystem *fs, uint32 parent_nod, const char *name, uint32 mode, file_read_cb read_cb, void *data, off_t size, uid_t uid, gid_t gid, long long ctime, long long mtime)
 {
 	uint32 nod = mknod_fs(fs, parent_nod, name, mode|FM_IFREG, uid, gid, 0, 0, ctime, mtime);
 	nod_info *ni;
@@ -2721,6 +3176,29 @@ calc_file_alloc_blocks(unsigned long long size)
 	const unsigned long long double_blocks = (unsigned long long)ADDR_PER_BLOCK * ADDR_PER_BLOCK;
 	unsigned long long file_blocks = size / BLOCKSIZE + (size % BLOCKSIZE != 0);
 	unsigned long long final_file_blocks;
+	if(ext4_profile) {
+		unsigned long long runs = file_blocks, metadata = 0;
+		unsigned capacity = (BLOCKSIZE - 12) / 12;
+		/* Worst case: one initialized extent per logical block (holes and
+		 * group metadata can split every run). Splits leave one short left
+		 * node at each level, hence the extra node in this recurrence.
+		 * Also budget classic mapping for slow symlinks and the journal. */
+		if(file_blocks > UINT32_MAX) return -1;
+		while(runs > 4) {
+			runs = (runs + capacity - 1) / capacity + 1;
+			metadata += runs;
+		}
+		if(file_blocks > EXT2_IND_BLOCK) {
+			unsigned long long indirect = (file_blocks + ADDR_PER_BLOCK - 1) / ADDR_PER_BLOCK;
+			metadata += indirect;
+			while(indirect > 1) {
+				indirect = (indirect + ADDR_PER_BLOCK - 1) / ADDR_PER_BLOCK;
+				metadata += indirect;
+			}
+		}
+		if(file_blocks + metadata > LONG_MAX) return -1;
+		return file_blocks + metadata;
+	}
 	if(file_blocks > EXT2_IND_BLOCK + ADDR_PER_BLOCK + double_blocks + double_blocks * ADDR_PER_BLOCK)
 		return -1;
 
@@ -2847,7 +3325,7 @@ stats_entry(struct stats *stats, const char *path, int is_dir)
 	parent = stats_directory(stats, *full ? full : "/");
 	/* Sequential packing is an upper bound on add2dir's first-fit packing.
 	 * Duplicate entries may overestimate, but cannot make the image too small. */
-	if(parent->used + reclen > BLOCKSIZE) {
+	if(parent->used + reclen > BLOCKSIZE - (ext4_profile ? EXT4_DIR_TAIL_SIZE : 0)) {
 		parent->blocks++;
 		parent->used = 0;
 	}
@@ -2901,11 +3379,12 @@ tar_skip(FILE *fh, unsigned long long bytes, off_t file_size)
 #endif
 
 static void
-add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
+add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids, int squash_perms, int copy_xattrs, long long fs_timestamp, struct stats *stats)
 {
 #ifndef HAVE_LIBARCHIVE
 	uint32 nod, hlnod, oldnod;
-	uint32 uid, gid, mode, major, minor, ctime, mtime;
+	uint32 uid, gid, mode, major, minor;
+	long long ctime, mtime;
 	char buffer[TAR_BLOCKSIZE];
 	char pathbuf[TAR_FULLFILENAME], *path, *path2 = NULL, *dir, *name;
 	char type;
@@ -2961,7 +3440,11 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			filesize = (size_t)raw_size;
 			padding = (TAR_BLOCKSIZE - filesize % TAR_BLOCKSIZE) % TAR_BLOCKSIZE;
 		}
-		mtime = checked_tar_number(OCTAL_READ(tarhead->mtime), UINT32_MAX, "mtime");
+		mtime = OCTAL_READ(tarhead->mtime);
+		if(ext4_profile) {
+			if(!normalize_time) check_inode_seconds(mtime);
+		}
+		else mtime = checked_tar_number(mtime, UINT32_MAX, "mtime");
 		ctime = fs_timestamp;
 		uid = checked_tar_number(OCTAL_READ(tarhead->uid), UINT32_MAX, "uid");
 		gid = checked_tar_number(OCTAL_READ(tarhead->gid), UINT32_MAX, "gid");
@@ -3162,7 +3645,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 	struct archive_entry *entry;
 	char *path2, *path3, *dir, *name, *lnk;
 	unsigned long long filesize;
-	uint32 uid, gid, mode, ctime, mtime;
+	uint32 uid, gid, mode;
+	long long ctime, mtime;
 	locale_t archive_locale;
 	locale_t old_locale;
 	/*
@@ -3202,6 +3686,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		mode = archive_entry_mode(entry);
 		if (stats)
 		{
+			check_source_times(archive_entry_ctime(entry), archive_entry_mtime(entry),
+				archive_entry_ctime_nsec(entry), archive_entry_mtime_nsec(entry));
 			stats_entry(stats, archive_entry_pathname(entry), (mode & S_IFMT) == S_IFDIR);
 			// depending on the archive, the entry size might not
 			// be set in the first place in which case the
@@ -3309,6 +3795,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 						error_msg("ignoring entry %s with mode %d", archive_entry_pathname(entry), mode & S_IFMT);
 					}
 			}
+			if(entry_nod)
+				set_inode_nanos(fs, entry_nod, archive_entry_ctime_nsec(entry), archive_entry_mtime_nsec(entry));
 			// set extended attributes from the archive entry
 			if (entry_nod && copy_xattrs && archive_entry_xattr_count(entry) > 0) {
 				int xcount = archive_entry_xattr_count(entry);
@@ -3393,15 +3881,16 @@ parse_device_number(char *text, unsigned long *value, int base,
 }
 
 static void
-add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp, struct stats *stats)
+add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, long long fs_timestamp, struct stats *stats)
 {
 	unsigned long mode, uid, gid, major, minor;
 	unsigned long start, increment, count;
-	uint32 nod, ctime, mtime;
+	uint32 nod;
+	long long ctime, mtime;
 	char *c, type, *path = NULL, *path2 = NULL, *dir, *name, *line = NULL;
 	size_t len = 0;
 	struct stat st;
-	int nbargs, path_end, lineno = 0;
+	int nbargs, path_end, root_entry, lineno = 0;
 	nod_info *ni;
 	inode *pnode;
 
@@ -3459,7 +3948,8 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 			}
 		}
 		mode &= FM_IMASK;
-		if (fs && strcmp(path, "/") == 0) {
+		root_entry = !strcmp(path, "/");
+		if (fs && root_entry) {
 			// if the entry modifies the root node, don't call
 			// basename and dirname but chmod the root node
 			// directly
@@ -3525,6 +4015,12 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 				continue;
 		}
 		if(stats) {
+			/* Only effective, potentially creating entries use spec mtime.
+			 * Keep existing counting (including root entries) unchanged.
+			 * Directory packing stats do not reliably identify all existing
+			 * nodes, so other chmod-only cases remain conservative. */
+			if(!root_entry && (!count || start < count))
+				check_source_times(ctime, mtime, 0, stat_mtime_nsec(&st));
 			if(count > 0) {
 				if(count > start) {
 					unsigned long i;
@@ -3560,8 +4056,10 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 					oldnod = find_dir(fs, nod, dname);
 					if(oldnod)
 						chmod_fs(fs, oldnod, mode, uid, gid);
-					else
-						mknod_fs(fs, nod, dname, mode, uid, gid, major, minor + (i - start) * increment, ctime, mtime);
+					else {
+						uint32 created = mknod_fs(fs, nod, dname, mode, uid, gid, major, minor + (i - start) * increment, ctime, mtime);
+						set_inode_nanos(fs, created, 0, stat_mtime_nsec(&st));
+					}
 				}
 				free(dname);
 			}
@@ -3570,8 +4068,10 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 				uint32 oldnod = find_dir(fs, nod, name);
 				if(oldnod)
 					chmod_fs(fs, oldnod, mode, uid, gid);
-				else
-					mknod_fs(fs, nod, name, mode, uid, gid, major, minor, ctime, mtime);
+				else {
+					uint32 created = mknod_fs(fs, nod, name, mode, uid, gid, major, minor, ctime, mtime);
+					set_inode_nanos(fs, created, 0, stat_mtime_nsec(&st));
+				}
 			}
 		}
 	}
@@ -3587,10 +4087,11 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 
 // adds a tree of entries to the filesystem from current dir
 static void
-add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
+add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_perms, int copy_xattrs, long long fs_timestamp, struct stats *stats)
 {
 	uint32 nod;
-	uint32 uid, gid, mode, ctime, mtime;
+	uint32 uid, gid, mode;
+	long long ctime, mtime;
 	const char *name;
 	FILE *fh;
 	struct dirent **dents = NULL;
@@ -3626,6 +4127,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 		if(squash_perms)
 			mode &= ~(FM_IRWXG | FM_IRWXO);
 		if(stats) {
+			check_source_times(ctime, mtime, 0, stat_mtime_nsec(&st));
 			stats_entry(stats, name, S_ISDIR(st.st_mode));
 			switch(st.st_mode & S_IFMT)
 			{
@@ -3761,6 +4263,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 				default:
 					error_msg("ignoring entry %s", name);
 			}
+			if(nod) set_inode_nanos(fs, nod, 0, stat_mtime_nsec(&st));
 			if (save_nod && nod) {
 				if (fs->hdlinks.count == fs->hdlink_cnt) {
 					if ((fs->hdlinks.hdl =
@@ -3938,7 +4441,7 @@ default_journal_blocks(unsigned long blocks)
 }
 
 static void
-create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
+create_journal(filesystem *fs, uint32 blocks, long long timestamp)
 {
 	uint8 *buffer = get_workblk();
 	journal_superblock *journal = (journal_superblock *)buffer;
@@ -3974,7 +4477,7 @@ create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
 	node->i_size = blocks * BLOCKSIZE;
 	node->i_mode = FM_IFREG | 0600;
 	node->i_links_count = 1;
-	node->i_atime = node->i_ctime = node->i_mtime = timestamp;
+	set_inode_times(fs, node, timestamp, timestamp);
 	memcpy(fs->sb->s_jnl_blocks, node->i_block, sizeof(node->i_block));
 	fs->sb->s_jnl_blocks[16] = node->i_size;
 	put_nod(ni);
@@ -3985,7 +4488,7 @@ create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
 }
 
 static void
-create_resize_inode(filesystem *fs, uint32 timestamp)
+create_resize_inode(filesystem *fs, long long timestamp)
 {
 	uint32 groups = GRP_NBGROUPS(fs);
 	uint32 gdsz = rndup(groups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
@@ -4030,7 +4533,7 @@ create_resize_inode(filesystem *fs, uint32 timestamp)
 	node->i_dir_acl = size >> 32;
 	if(size > 0x7fffffffU)
 		fs->sb->s_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
-	node->i_atime = node->i_ctime = node->i_mtime = timestamp;
+	set_inode_times(fs, node, timestamp, timestamp);
 	put_nod(ni);
 	fs->sb->s_feature_compat |= EXT2_FEATURE_COMPAT_RESIZE_INODE;
 }
@@ -4052,12 +4555,17 @@ try_geometry(uint32 blocks, uint32 inodes, uint32 bpg, uint32 reserved_gdt,
 	unsigned long long gdt, table, overhead, last;
 	uint32 group;
 
-	ipg = (ipg + INODES_PER_BLOCK - 1) / INODES_PER_BLOCK * INODES_PER_BLOCK;
+	/* Inode bitmap lengths are whole bytes, even with four 256-byte
+	 * records per 1 KiB block. Also retain whole inode-table blocks. */
+	{
+		unsigned alignment = MAX(8, BLOCKSIZE / creation_inode_size());
+		ipg = (ipg + alignment - 1) / alignment * alignment;
+	}
 	if(ipg < 16) ipg = 16;
 	if(ipg > 8 * BLOCKSIZE || ipg * groups > UINT32_MAX)
 		return 0;
 	gdt = (groups * sizeof(groupdescriptor) + BLOCKSIZE - 1) / BLOCKSIZE;
-	table = ipg / INODES_PER_BLOCK;
+	table = ipg * creation_inode_size() / BLOCKSIZE;
 	overhead = 2 + table + 1 + gdt + reserved_gdt;
 	if(overhead > bpg)
 		return 0;
@@ -4108,7 +4616,7 @@ calculate_geometry(uint32 blocks, uint32 inodes, uint32 reserved_gdt)
 // initialize an empty filesystem
 static filesystem *
 init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
-	uint32 fs_timestamp, uint32 creator_os, int swapit, char *fname, uint32 resize_blocks)
+	long long fs_timestamp, uint32 creator_os, int swapit, char *fname, uint32 resize_blocks)
 {
 	uint32 i;
 	filesystem *fs;
@@ -4148,6 +4656,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	free_blocks = geometry.free_blocks;
 
 	fs = alloc_fs(swapit, fname, nbblocks, NULL);
+	fs->timestamp = fs_timestamp;
 	fs->sb = calloc(1, SUPERBLOCK_SIZE);
 	if (!fs->sb)
 		error_msg_and_die("error allocating header memory");
@@ -4173,13 +4682,30 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	fs->sb->s_wtime = fs_timestamp;
 	fs->sb->s_magic = EXT2_MAGIC_NUMBER;
 	fs->sb->s_lastcheck = fs_timestamp;
+	if(ext4_profile) {
+		/* ext4 superblock high timestamp bytes, kernel super.html offsets. */
+		uint8 *raw = (uint8 *)fs->sb;
+		if(fs_timestamp < 0 || fs_timestamp > EXT4_TIME_MAX)
+			error_msg_and_die("filesystem timestamp outside supported ext4 range");
+		fs->sb->s_mkfs_time = fs_timestamp;
+		raw[0x274] = (unsigned long long)fs_timestamp >> 32; /* wtime_hi */
+		raw[0x276] = (unsigned long long)fs_timestamp >> 32; /* mkfs_time_hi */
+		raw[0x277] = (unsigned long long)fs_timestamp >> 32; /* lastcheck_hi */
+	}
 	fs->sb->s_creator_os = creator_os;
+	memcpy(fs->sb->s_uuid, creation_uuid, sizeof(creation_uuid));
 
 	// set rev1 fields for sparse_super support
 	fs->sb->s_rev_level = 1;
 	fs->sb->s_first_ino = EXT2_GOOD_OLD_FIRST_INO;
-	fs->sb->s_inode_size = EXT2_GOOD_OLD_INODE_SIZE;
+	fs->sb->s_inode_size = creation_inode_size();
 	fs->sb->s_feature_ro_compat = EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER;
+	if(ext4_profile) {
+		fs->sb->s_feature_ro_compat |= EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
+		ext_put16((uint8 *)fs->sb + 0x15c, sizeof(inode_extra));
+		ext_put16((uint8 *)fs->sb + 0x15e, sizeof(inode_extra));
+		((uint8 *)fs->sb)[0x175] = 1; /* CRC32c */
+	}
 	fs->sb->s_reserved_gdt_blocks = resize_blocks;
 
 	set_file_size(fs);
@@ -4258,6 +4784,16 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 		put_gd(gi);
 	}
 
+	/* Reserved records are allocated in the bitmap too. Initialize their
+	 * complete chosen stride, including the extra-size policy. */
+	if(ext4_profile) {
+		for(nod = 1; nod < EXT2_FIRST_INO; nod++) {
+			inode *node = get_nod(fs, nod, &ni);
+			init_inode_record(fs, node);
+			put_nod(ni);
+		}
+	}
+
 	// make root inode and directory
 	/* We have groups now. Add the root filesystem in group 0 */
 	/* Also increment the directory count for group 0 */
@@ -4267,10 +4803,12 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	put_gd(gi);
 	itab0 = get_nod(fs, EXT2_ROOT_INO, &ni);
 	itab0->i_mode = FM_IFDIR | FM_IRWXU | FM_IRGRP | FM_IROTH | FM_IXGRP | FM_IXOTH;
+	if(ext4_profile) {
+		fs->sb->s_feature_incompat |= EXT4_FEATURE_INCOMPAT_EXTENTS | EXT2_FEATURE_INCOMPAT_FILETYPE;
+		ext_init_inode(itab0);
+	}
 	set_inode_owner(itab0, 0, 0);
-	itab0->i_ctime = fs_timestamp;
-	itab0->i_mtime = fs_timestamp;
-	itab0->i_atime = fs_timestamp;
+	set_inode_times(fs, itab0, fs_timestamp, fs_timestamp);
 	itab0->i_size = 0;
 	itab0->i_links_count = 2;
 	put_nod(ni);
@@ -4293,8 +4831,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 		nod = mkdir_fs(fs, EXT2_ROOT_INO, "lost+found", FM_IRWXU,
 			       0, 0, fs_timestamp, fs_timestamp);
 		b = get_workblk();
-		memset(b, 0, BLOCKSIZE);
-		((directory*)b)->d_rec_len = swapit ? swab16(BLOCKSIZE) : BLOCKSIZE;
+		init_empty_directory_block(fs, b);
 		inode_pos_init(fs, &ipos, nod, INODE_POS_EXTEND, NULL);
 		// It is always 16 blocks to start out with
 		for(i = 1; i < 16; i++)
@@ -4334,6 +4871,8 @@ load_fs(FILE *fh, int swapit, char *fname)
 	if(swapit) swap_sb(&sb);
 	if(sb.s_magic != EXT2_MAGIC_NUMBER || sb.s_log_block_size > 2)
 		error_msg_and_die("not a supported ext2 filesystem");
+	if(sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
+		error_msg_and_die("ext4 starting images are not supported");
 	/* The starting image, not the command-line default, defines its layout. */
 	blocksize = 1024U << sb.s_log_block_size;
 	rewind(fh);
@@ -4391,7 +4930,7 @@ load_fs(FILE *fh, int swapit, char *fname)
 	// allocation hint arrays for O(1) amortized block/inode allocation
 	{
 		uint32 nbgroups = GRP_NBGROUPS(fs);
-		uint32 group, table_blocks = (fs->sb->s_inodes_per_group + INODES_PER_BLOCK - 1) / INODES_PER_BLOCK;
+		uint32 group, table_blocks = (fs->sb->s_inodes_per_group + INODES_PER_BLOCK(fs) - 1) / INODES_PER_BLOCK(fs);
 		uint32 gdt_blocks = (nbgroups - 1) / GDS_PER_BLOCK + 1;
 		if(gdt_blocks > fs->sb->s_blocks_count - GDS_START)
 			error_msg_and_die("group descriptor table exceeds starting image");
@@ -4727,7 +5266,7 @@ print_fs(filesystem *fs)
 	     fs->sb->s_blocks_per_group, fs->sb->s_frags_per_group,
 	     fs->sb->s_inodes_per_group);
 	printf("Size of inode table: %d blocks\n",
-		(int)(fs->sb->s_inodes_per_group * sizeof(inode) / BLOCKSIZE));
+		(int)(fs->sb->s_inodes_per_group * inode_record_size(fs) / BLOCKSIZE));
 	for (i = 0; i < GRP_NBGROUPS(fs); i++) {
 		printf("Group No: %u\n", i+1);
 		gd = get_gd(fs, i, &gi);
@@ -4750,10 +5289,8 @@ print_fs(filesystem *fs)
 }
 
 static void
-finish_fs(filesystem *fs)
+flush_fs_caches(filesystem *fs)
 {
-	uint32 i, nbgroups, gdsz;
-
 	if (cache_flush(&fs->inodes))
 		error_msg_and_die("entry mismatch on inode cache flush");
 	if (cache_flush(&fs->blkmaps))
@@ -4762,17 +5299,156 @@ finish_fs(filesystem *fs)
 		error_msg_and_die("entry mismatch on gd cache flush");
 	if (cache_flush(&fs->blks))
 		error_msg_and_die("entry mismatch on block cache flush");
-	if(fs->swapit)
-		swap_sb(fs->sb);
-	// write primary superblock
-	if (fseek(fs->f, SUPERBLOCK_OFFSET, SEEK_SET))
-		perror_msg_and_die("fseek");
-	if(fwrite(fs->sb, SUPERBLOCK_SIZE, 1, fs->f) != 1)
-		perror_msg_and_die("output filesystem superblock");
+}
+
+/* Finalization owns disk bytes exclusively after the caches are emptied.
+ * Do not use get_nod/get_gd/get_blk here: later eviction of such a view could
+ * overwrite a completed checksum. No allocation or metadata mutation follows. */
+static void
+read_metadata(filesystem *fs, off_t offset, uint8 *buffer, size_t length)
+{
+	if(fseeko(fs->f, offset, SEEK_SET) || fread(buffer, length, 1, fs->f) != 1)
+		perror_msg_and_die("reading final metadata");
+}
+
+static void
+write_metadata(filesystem *fs, off_t offset, const uint8 *buffer, size_t length)
+{
+	if(fseeko(fs->f, offset, SEEK_SET) || fwrite(buffer, length, 1, fs->f) != 1)
+		perror_msg_and_die("writing final metadata");
+}
+
+static void
+checksum_directory(filesystem *fs, uint32 physical, uint32 seed)
+{
+	block buffer = get_workblk();
+	unsigned tail = BLOCKSIZE - EXT4_DIR_TAIL_SIZE;
+	read_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	if(ext_get32(buffer + tail) || ext_get16(buffer + tail + 4) != EXT4_DIR_TAIL_SIZE ||
+	   buffer[tail + 6] || buffer[tail + 7] != EXT4_FT_DIR_CSUM)
+		error_msg_and_die("missing directory checksum tail in block %u", physical);
+	ext_put32(buffer + tail + 8, crc32c(seed, buffer, tail));
+	write_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	free_workblk(buffer);
+}
+
+static void
+checksum_extents(filesystem *fs, const uint8 *root, uint32 seed, int directory_data)
+{
+	unsigned i, entries = ext_get16(root + 2), depth = ext_get16(root + 6);
+	ext_check(root);
+	for(i = 0; i < entries; i++) {
+		const uint8 *entry = root + 12 * (i + 1);
+		if(depth) {
+			uint32 physical = ext_get32(entry + 4);
+			block child = get_workblk();
+			unsigned tail;
+			read_metadata(fs, (off_t)physical * BLOCKSIZE, child, BLOCKSIZE);
+			checksum_extents(fs, child, seed, directory_data);
+			tail = 12 + ext_get16(child + 4) * 12;
+			if(tail > BLOCKSIZE - sizeof(uint32))
+				error_msg_and_die("extent checksum tail outside block %u", physical);
+			ext_put32(child + tail, crc32c(seed, child, tail));
+			write_metadata(fs, (off_t)physical * BLOCKSIZE, child, BLOCKSIZE);
+			free_workblk(child);
+		} else if(directory_data) {
+			unsigned j, length = ext_get16(entry + 4);
+			uint32 physical = ext_get32(entry + 8);
+			for(j = 0; j < length; j++) checksum_directory(fs, physical + j, seed);
+		}
+	}
+}
+
+static void
+checksum_xattr(filesystem *fs, uint32 physical, uint32 seed)
+{
+	block buffer = get_workblk();
+	uint8 block_number[8] = {0};
+	read_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	if(ext_get32(buffer) != EXT2_XATTR_MAGIC)
+		error_msg_and_die("invalid external attribute block %u", physical);
+	ext_put32(block_number, physical);
+	seed = crc32c(seed, block_number, sizeof(block_number));
+	ext_put32(buffer + offsetof(struct ext2_xattr_header, h_checksum), 0);
+	ext_put32(buffer + offsetof(struct ext2_xattr_header, h_checksum), crc32c(seed, buffer, BLOCKSIZE));
+	write_metadata(fs, (off_t)physical * BLOCKSIZE, buffer, BLOCKSIZE);
+	free_workblk(buffer);
+}
+
+static void
+checksum_metadata(filesystem *fs)
+{
+	uint32 groups = GRP_NBGROUPS(fs), group;
+	uint32 seed = crc32c(UINT32_MAX, fs->sb->s_uuid, sizeof(fs->sb->s_uuid));
+	size_t gdt_size = rndup(groups * sizeof(groupdescriptor), BLOCKSIZE);
+	uint8 *gdt = malloc(gdt_size);
+	block bitmap = get_workblk(), record = get_workblk();
+	unsigned stride = inode_record_size(fs);
+	if(!gdt) error_msg_and_die("out of memory finalizing descriptors");
+	read_metadata(fs, (off_t)GDS_START * BLOCKSIZE, gdt, gdt_size);
+	for(group = 0; group < groups; group++) {
+		uint8 *gd = gdt + group * sizeof(groupdescriptor);
+		uint32 j, table = ext_get32(gd + 8);
+		read_metadata(fs, (off_t)ext_get32(gd) * BLOCKSIZE, bitmap, BLOCKSIZE);
+		ext_put16(gd + 0x18, crc32c(seed, bitmap, fs->sb->s_blocks_per_group / 8));
+		read_metadata(fs, (off_t)ext_get32(gd + 4) * BLOCKSIZE, bitmap, BLOCKSIZE);
+		ext_put16(gd + 0x1a, crc32c(seed, bitmap, fs->sb->s_inodes_per_group / 8));
+		for(j = 0; j < group_inode_count(fs, group); j++) {
+			uint32 number, inode_seed, checksum, acl;
+			unsigned mode;
+			off_t offset;
+			if(!allocated(bitmap, j + 1)) continue;
+			number = group * fs->sb->s_inodes_per_group + j + 1;
+			offset = (off_t)table * BLOCKSIZE + (off_t)j * stride;
+			read_metadata(fs, offset, record, stride);
+			inode_seed = crc32c_le32(crc32c_le32(seed, number), ext_get32(record + 0x64));
+			mode = ext_get16(record) & FM_IFMT;
+			if(ext_get32(record + 0x20) & EXT4_EXTENTS_FL)
+				checksum_extents(fs, record + 0x28, inode_seed, mode == FM_IFDIR);
+			else if(mode == FM_IFDIR)
+				error_msg_and_die("checksum finalization requires extent-mapped directories");
+			acl = ext_get32(record + 0x68);
+			if(acl) checksum_xattr(fs, acl, seed);
+			ext_put16(record + EXT4_INODE_CHECKSUM_LO, 0);
+			if(stride >= EXTRA_OFFSET(i_checksum_hi) + 2 && ext_get16(record + 0x80) >= 4)
+				ext_put16(record + EXTRA_OFFSET(i_checksum_hi), 0);
+			checksum = crc32c(inode_seed, record, stride);
+			ext_put16(record + EXT4_INODE_CHECKSUM_LO, checksum);
+			if(stride >= EXTRA_OFFSET(i_checksum_hi) + 2 && ext_get16(record + 0x80) >= 4)
+				ext_put16(record + EXTRA_OFFSET(i_checksum_hi), checksum >> 16);
+			write_metadata(fs, offset, record, stride);
+		}
+		/* Bitmap fields must be installed before the descriptor checksum. */
+		ext_put16(gd + 0x1e, 0);
+		ext_put16(gd + 0x1e, crc32c(crc32c_le32(seed, group), gd, sizeof(groupdescriptor)));
+	}
+	write_metadata(fs, (off_t)GDS_START * BLOCKSIZE, gdt, gdt_size);
+	free_workblk(record);
+	free_workblk(bitmap);
+	free(gdt);
+}
+
+static void
+write_superblock(filesystem *fs, off_t offset, uint32 group)
+{
+	superblock disk = *fs->sb;
+	disk.s_block_group_nr = group;
+	if(fs->swapit) swap_sb(&disk);
+	if(fs->sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
+		ext_put32((uint8 *)&disk + EXT4_SUPER_CHECKSUM, crc32c(UINT32_MAX, (uint8 *)&disk, EXT4_SUPER_CHECKSUM));
+	write_metadata(fs, offset, (const uint8 *)&disk, sizeof(disk));
+}
+
+static void
+finish_fs(filesystem *fs)
+{
+	uint32 i, nbgroups, gdsz;
+	flush_fs_caches(fs);
+	if(fs->sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
+		checksum_metadata(fs);
+	write_superblock(fs, SUPERBLOCK_OFFSET, 0);
 
 	// write backup superblock+GDT copies for sparse_super groups
-	if(fs->swapit)
-		swap_sb(fs->sb);
 	if(fs->sb->s_feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
 	{
 		uint32 blocks_per_group = fs->sb->s_blocks_per_group;
@@ -4803,15 +5479,7 @@ finish_fs(filesystem *fs)
 			sb_offset = (off_t)group_start * BLOCKSIZE;
 
 			// write backup superblock with correct block_group_nr
-			fs->sb->s_block_group_nr = i;
-			if(fs->swapit)
-				swap_sb(fs->sb);
-			if(fseeko(fs->f, sb_offset, SEEK_SET))
-				perror_msg_and_die("fseek backup sb");
-			if(fwrite(fs->sb, SUPERBLOCK_SIZE, 1, fs->f) != 1)
-				perror_msg_and_die("write backup superblock");
-			if(fs->swapit)
-				swap_sb(fs->sb);
+			write_superblock(fs, sb_offset, i);
 
 			// write backup GDT
 			if(fseeko(fs->f, sb_offset + BLOCKSIZE, SEEK_SET))
@@ -4821,13 +5489,11 @@ finish_fs(filesystem *fs)
 		}
 		free(gdt_buf);
 
-		// restore primary superblock's block_group_nr
-		fs->sb->s_block_group_nr = 0;
 	}
 }
 
 static void
-populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
+populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_uids, int squash_perms, int copy_xattrs, long long fs_timestamp, struct stats *stats)
 {
 	int i;
 	for(i = 0; i < nlayers; i++)
@@ -4959,8 +5625,10 @@ showhelp(void)
 	"  -G, --gid <gid>                  Override the group of created or updated entries.\n"
 	"  -P, --squash-perms                Squash permissions on all files.\n"
 	"  -X, --xattrs                      Copy extended attributes from source files.\n"
+	"  -4, --ext4                        Create a new extent-based ext4 image.\n"
+	"      --uuid <UUID>                 Set the UUID of a new filesystem.\n"
 	"  -F, --filetype                    Store file types in directory entries.\n"
-	"  -j, --journal                     Create an internal ext3 journal.\n"
+	"  -j, --journal                     Create an internal journal.\n"
 	"  -J, --journal-blocks <blocks>     Set journal size (implies -j).\n"
 	"  -R, --resize-reserve <blocks>     Reserve GDT blocks per superblock group for growth.\n"
 	"  -h, --help\n"
@@ -4994,16 +5662,38 @@ lookup_creator_os(const char *name)
         return EXT2_OS_LINUX;
 }
 
-static uint32
-parse_number(const char *value, const char *option, uint32 maximum)
+static unsigned long long
+parse_number(const char *value, const char *option, unsigned long long maximum)
 {
 	char *end;
 	unsigned long long number;
 	errno = 0;
 	number = strtoull(value, &end, 10);
 	if(!isdigit((unsigned char)value[0]) || *end || errno == ERANGE || number > maximum)
-		error_msg_and_die("%s requires an integer from 0 to %lu", option, (unsigned long)maximum);
+		error_msg_and_die("%s requires an integer from 0 to %llu", option, maximum);
 	return number;
+}
+
+static void
+parse_uuid(const char *text, uint8 uuid[16])
+{
+	unsigned i, digit = 0;
+	if(strlen(text) != 36)
+		error_msg_and_die("--uuid requires 8-4-4-4-12 hexadecimal digits");
+	memset(uuid, 0, 16);
+	for(i = 0; i < 36; i++) {
+		unsigned value;
+		if(i == 8 || i == 13 || i == 18 || i == 23) {
+			if(text[i] == '-') continue;
+			error_msg_and_die("--uuid requires 8-4-4-4-12 hexadecimal digits");
+		}
+		if(text[i] >= '0' && text[i] <= '9') value = text[i] - '0';
+		else if(text[i] >= 'a' && text[i] <= 'f') value = text[i] - 'a' + 10;
+		else if(text[i] >= 'A' && text[i] <= 'F') value = text[i] - 'A' + 10;
+		else error_msg_and_die("--uuid requires hexadecimal digits");
+		uuid[digit / 2] |= value << (digit % 2 ? 0 : 4);
+		digit++;
+	}
 }
 
 static int
@@ -5024,7 +5714,8 @@ main(int argc, char **argv)
 	int nbresrvd = -1;
 	double bytes_per_inode = -1;
 	double reserved_frac = -1;
-	uint32 fs_timestamp = 0;
+	long long fs_timestamp = 0;
+	const char *timestamp_option = NULL;
 	int fs_timestamp_set = 0;
 	int creator_os = CREATOR_OS;
 	char * fsout = "-";
@@ -5041,6 +5732,7 @@ main(int argc, char **argv)
 	int squash_perms = 0;
 	int copy_xattrs = 0;
 	int filetype = 0;
+	int uuid_requested = 0;
 	int journal_requested = 0;
 	uint32 journal_blocks = 0;
 	uint32 resize_blocks = 0;
@@ -5080,6 +5772,8 @@ main(int argc, char **argv)
 	  { "squash-perms",	no_argument,		NULL, 'P' },
 	  { "xattrs",		no_argument,		NULL, 'X' },
 	  { "filetype",		no_argument,		NULL, 'F' },
+	  { "ext4",		no_argument,		NULL, '4' },
+	  { "uuid",             required_argument,      NULL, 256 },
 	  { "journal",		no_argument,		NULL, 'j' },
 	  { "journal-blocks",	required_argument,	NULL, 'J' },
 	  { "resize-reserve",	required_argument,	NULL, 'R' },
@@ -5091,11 +5785,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:zfqUPXFjhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:4zfqUPXFjhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:zfqUPXFjhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:4zfqUPXFjhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -5169,7 +5863,7 @@ main(int argc, char **argv)
 				fs_timestamp_set = 1;
 				break;
 			case 't':
-				normalized_time = parse_number(optarg, "--timestamp", 0xffffffffU);
+				timestamp_option = optarg;
 				normalize_time = 1;
 				break;
 			case 'q':
@@ -5195,6 +5889,14 @@ main(int argc, char **argv)
 				break;
 			case 'F':
 				filetype = 1;
+				break;
+			case '4':
+				ext4_profile = 1;
+				filetype = 1;
+				break;
+			case 256:
+				parse_uuid(optarg, creation_uuid);
+				uuid_requested = 1;
 				break;
 			case 'j':
 				journal_requested = 1;
@@ -5230,16 +5932,21 @@ main(int argc, char **argv)
 	if(optind > (argc - 1))
 		error_msg_and_die("Not enough arguments. Try --help or else see the man page.");
 	fsout = argv[optind];
+	if(ext4_profile && fsin)
+		error_msg_and_die("--ext4 requires a new image, without -x (no ext4 loading or conversion)");
+	if(uuid_requested && fsin)
+		error_msg_and_die("--uuid requires a new image, without -x");
 
 	if(blocksize != 1024 && blocksize != 2048 && blocksize != 4096)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");
 	if(creator_os < 0)
 		error_msg_and_die("Creator OS unknown.");
-	if(bytes_per_inode != -1 && !(bytes_per_inode > sizeof(inode) && bytes_per_inode <= (double)LLONG_MAX))
-		error_msg_and_die("bytes per inode must be finite and greater than %lu", (unsigned long)sizeof(inode));
+	if(bytes_per_inode != -1 && !(bytes_per_inode > creation_inode_size() && bytes_per_inode <= (double)LLONG_MAX))
+		error_msg_and_die("bytes per inode must be finite and greater than %u", creation_inode_size());
 	if(nbblocks > INT_MAX)
 		error_msg_and_die("requested image is too large");
 	if(normalize_time) {
+		normalized_time = parse_number(timestamp_option, "--timestamp", ext4_profile ? EXT4_TIME_MAX : 0xffffffffU);
 		fs_timestamp = normalized_time;
 		fs_timestamp_set = 1;
 	}
@@ -5268,9 +5975,11 @@ main(int argc, char **argv)
 		if (source_date_epoch == NULL) {
 			fs_timestamp = time(NULL);
 		} else {
-			fs_timestamp = strtoll(source_date_epoch, NULL, 10);
+			fs_timestamp = ext4_profile ? parse_number(source_date_epoch, "SOURCE_DATE_EPOCH", EXT4_TIME_MAX) :
+				strtoll(source_date_epoch, NULL, 10);
 		}
 	}
+	if(!ext4_profile) fs_timestamp = (uint32)fs_timestamp;
 
 	if(fsin)
 	{
@@ -5369,11 +6078,11 @@ main(int argc, char **argv)
 				}
 				if(!nbgroups) nbgroups = 1;
 				nbinodes_per_group = rndup(((unsigned long long)nbinodes + nbgroups - 1) / nbgroups,
-							   (BLOCKSIZE / sizeof(inode)));
+							   MAX(8, BLOCKSIZE / creation_inode_size()));
 				if(nbinodes_per_group < 16)
 					nbinodes_per_group = 16;
 				gdsz = rndup(nbgroups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
-				itblsz = nbinodes_per_group * sizeof(inode) / BLOCKSIZE;
+				itblsz = nbinodes_per_group * creation_inode_size() / BLOCKSIZE;
 
 				{
 					unsigned long long total_overhead = 0, required;

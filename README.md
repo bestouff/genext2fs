@@ -1,7 +1,7 @@
 GENEXT2FS
 =========
 
-genext2fs - ext2 filesystem generator for embedded systems
+genext2fs - ext2/ext3/ext4 filesystem image generator for embedded systems
 
 SYNOPSIS
 --------
@@ -11,12 +11,41 @@ SYNOPSIS
 DESCRIPTION
 -----------
 
-**genext2fs** generates an ext2 filesystem as a normal (non-root) user.
+**genext2fs** generates ext2, ext3, and ext4 filesystem images as a normal
+(non-root) user.
 It does not require you to mount the image file to copy files on it, nor
 does it require that you become the superuser to make device nodes.
 
+Select the format when creating a new image:
+
+| Creation options | Format | Internal journal |
+|---|---|---|
+| Default | ext2 | No |
+| `-j` | ext3 | Yes, automatically sized |
+| `-4` | ext4 | No |
+| `-4 -j` | ext4 | Yes, automatically sized |
+
+Use `-J blocks` instead of `-j` to specify the journal size explicitly.
+For writable deployments, prefer `-4 -j`; for read-only images, `-4` without
+a journal avoids that overhead. Metadata checksums detect corruption; they
+do not replace journal recovery.
+
+Current `-4` defaults are:
+
+| Setting | Default |
+|---|---|
+| Format features | Extents, FILETYPE, 256-byte inodes, extended timestamps, `metadata_csum` |
+| Journal | Off; enable with `-j` or `-J blocks` |
+| Block size | 1024 bytes (`-B`) |
+| UUID | All zero (`--uuid`) |
+| Reserved blocks | 5% (`-m`) |
+| Optional features | Xattr copying (`-X`), zero-block holes (`-z`), and resize reservations (`-R`) are opt-in |
+
+Consider `-B 4096` for general Linux images, `-m 0` for minimal read-only
+images, and an explicit `--uuid` for deployment identity.
+
 The filesystem image is created in the file *output-image*. If not
-specified, it is sent to stdout. The `-d` and `-a` options support reading
+specified, it is sent to stdout. The `-D` and `-a` options support reading
 from stdin if a single hyphen is given as an argument. Thus, genext2fs
 can be used as part of a pipeline without any temporary files.
 
@@ -29,6 +58,39 @@ minimised by trial and error.
 
 OPTIONS
 -------
+
+**-4, --ext4**
+
+Create a new ext4 image with extent-mapped regular files and directories and
+directory file types enabled, 256-byte inodes, extended timestamps, and metadata
+checksums. Group descriptors remain 32 bytes. Symlinks, devices,
+the resize inode, and the optional journal retain their existing layouts.
+Extent trees grow through depth 5; initialized runs contain at most 32768
+blocks, and holes remain unmapped logical positions. Existing image/block,
+size, ownership, and special-file limits still apply.
+
+All input formats and existing creation options remain available. Automatic
+sizing conservatively budgets one extent per logical data block, including
+tree splits and group-boundary fragmentation; `-z` may leave additional free
+space. No mount is needed to generate the image. Ext4 loading and conversion
+are not supported: `-4` cannot be combined with `-x`, and `-x` rejects ext4
+images.
+
+Ext4 inode records reserve 32 initialized extra bytes (`EXTRA_ISIZE`). Ext2
+records remain 128 bytes; inode-table sizing uses the selected format's stride.
+Ext4 stores extended seconds and available source nanoseconds. Birthtime is
+the selected filesystem creation timestamp, with zero nanoseconds, for every
+created file, directory, symlink, device, and active special inode; it does not
+depend on host birthtime support. Inactive reserved inodes retain zero times.
+
+Ext4 metadata uses CRC32c checksums for superblocks (including backups), group
+descriptors, allocation bitmaps, full inode records, linear directory blocks,
+external extent nodes, and external xattr blocks. Directory checksum tails
+reserve 12 bytes per block from construction. Checksums cover finalized
+little-endian bytes; they detect metadata corruption, not file-content damage
+or malicious changes. Journaling remains optional and does not enable journal
+checksum features. This profile does not enable `64BIT`, `GDT_CSUM`,
+`CSUM_SEED`, `FLEX_BG`, directory indexing, or in-inode xattrs.
 
 **-x, --starting-image image**
 
@@ -83,6 +145,14 @@ if the resulting number of inodes is larger.
 
 Set the volume label for the filesystem.
 
+**--uuid UUID**
+
+Set a new filesystem's UUID using `8-4-4-4-12` hexadecimal digits, for example
+`00112233-4455-6677-8899-aabbccddeeff`. Applies to fresh ext2 or ext4 images
+and their optional journals. The default remains an all-zero UUID for
+deterministic output. Cannot be combined with `-x`; `-U` still means squash
+ownership, not UUID selection.
+
 **-i, --bytes-per-inode ratio**
 
 Used to calculate the minimum number of inodes from the available blocks.
@@ -90,7 +160,8 @@ Inodes are computed by multiplying the number of blocks (`-b`) by the blocksize
 (`-B`, default 1024) and dividing that by the **ratio** given in this option. If the result
 is larger than the number of required inodes counted from the input or the
 minimum number of inodes from the `-N` option, then the value computed by
-this option is used. The ratio must exceed the 128-byte inode size.
+this option is used. The ratio must exceed the inode size (128 bytes for ext2,
+256 bytes for ext4).
 Automatic sizing includes the inode tables required by this ratio.
 
 **-m, --reserved-percentage N**
@@ -130,11 +201,12 @@ and ranges from 1 to block-size/4. Automatic sizing includes the reservation.
 
 **-j, --journal** / **-J, --journal-blocks blocks**
 
-Create an ext3 image with an internal journal. `-j` chooses a size;
+Create an internal journal (ext3 by default, or ext4 with `-4`). `-j` chooses a size;
 `-J` specifies it in filesystem blocks. Automatic sizing accounts for
 the journal. At least 1024 journal blocks are required, with a size below
 2 GiB and at most half the image. Journal creation requires a new image;
-clean journaled images can subsequently be loaded with `-x`.
+compatible clean ext3/legacy journaled images can subsequently be loaded with
+`-x`. Ext4 images remain unsupported as starting images.
 
 **-F, --filetype**
 
@@ -155,6 +227,25 @@ Normalize atime, ctime, and mtime of created or explicitly updated entries
 to a Unix timestamp, for reproducible images regardless of source mtimes.
 Applies to directory, tar, and device-table input, and to new filesystem
 creation timestamps. Overrides `-f` and `SOURCE_DATE_EPOCH`.
+
+Ext4 accepts `0..15032385535` (`0x37fffffff`) seconds, regardless of whether
+`-4` precedes `-t`. Ext2 retains its existing `0..4294967295` numeric range
+and raw 32-bit encoding; that range is not a promise of interoperable ext2
+inode dates beyond 2038. Ext4 source timestamps support signed seconds from
+`-2147483648` through `15032385535`; out-of-range values are rejected.
+Seekable directory, device-table, and archive inputs are checked during
+pre-counting, before opening the output. A valid `-t` override replaces source
+dates, so unnormalized out-of-range source dates do not prevent that import.
+`-t` sets all selected inode timestamps, including ext4 birthtime, to whole
+seconds with zero nanoseconds. Filesystem write/check/creation times include
+their ext4 high bytes when needed.
+
+Without `-t`, existing import semantics remain: atime mirrors mtime; directory
+and device-table imports take ctime from the selected filesystem timestamp,
+while libarchive supplies archive ctime. Available mtime nanoseconds from the
+host and ctime/mtime nanoseconds from libarchive are preserved in ext4. The
+built-in tar reader supplies whole seconds. `-f` and `SOURCE_DATE_EPOCH`
+select filesystem/creation time but do not normalize imported mtimes.
 
 **-f, --faketime**
 

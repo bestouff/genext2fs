@@ -134,6 +134,7 @@ done
 
 if command -v python3 >/dev/null 2>&1; then
 	python3 "$origin_dir/test-audit.py"
+	python3 "$origin_dir/test-ext4.py"
 else
 	echo "SKIP audit fixtures (python3 not found)"
 fi
@@ -141,7 +142,7 @@ fi
 if [ -x ./test-internals ]; then
 	echo "Testing forced byte-swap paths"
 	./test-internals
-	for fixture in truncated-xattr long-xattr double-free directory-limit link-limit tar-overflow tar-mode tar-checksum; do
+	for fixture in truncated-xattr long-xattr double-free directory-limit link-limit tar-overflow tar-mode tar-checksum inode-time-range inode-time-negative-range; do
 		if ./test-internals "$fixture"; then
 			echo "invalid internal fixture was accepted: $fixture"
 			exit 1
