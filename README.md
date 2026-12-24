@@ -1,7 +1,7 @@
 GENEXT2FS
 =========
 
-genext2fs - ext2 filesystem generator for embedded systems
+genext2fs - ext2/ext3/ext4 filesystem image generator for embedded systems
 
 SYNOPSIS
 --------
@@ -11,12 +11,38 @@ SYNOPSIS
 DESCRIPTION
 -----------
 
-**genext2fs** generates an ext2 filesystem as a normal (non-root) user.
+**genext2fs** generates ext2, ext3, and ext4 filesystem images as a normal
+(non-root) user.
 It does not require you to mount the image file to copy files on it, nor
 does it require that you become the superuser to make device nodes.
 
-Ext2 remains the default. Use `-4` to create a fresh extent-based ext4 image;
-add `-j` or `-J` if an internal journal is required.
+Select the format when creating a new image:
+
+| Creation options | Format | Internal journal |
+|---|---|---|
+| Default | ext2 | No |
+| `-j` | ext3 | Yes, automatically sized |
+| `-4` | ext4 | No |
+| `-4 -j` | ext4 | Yes, automatically sized |
+
+Use `-J blocks` instead of `-j` to specify the journal size explicitly.
+For writable deployments, prefer `-4 -j`; for read-only images, `-4` without
+a journal avoids that overhead. Metadata checksums detect corruption; they
+do not replace journal recovery.
+
+Current `-4` defaults are:
+
+| Setting | Default |
+|---|---|
+| Format features | Extents, FILETYPE, 256-byte inodes, extended timestamps, `metadata_csum` |
+| Journal | Off; enable with `-j` or `-J blocks` |
+| Block size | 1024 bytes (`-B`) |
+| UUID | All zero (`--uuid`) |
+| Reserved blocks | 5% (`-m`) |
+| Optional features | Xattr copying (`-X`), zero-block holes (`-z`), and resize reservations (`-R`) are opt-in |
+
+Consider `-B 4096` for general Linux images, `-m 0` for minimal read-only
+images, and an explicit `--uuid` for deployment identity.
 
 The filesystem image is created in the file *output-image*. If not
 specified, it is sent to stdout. The `-D` and `-a` options support reading
