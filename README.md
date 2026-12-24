@@ -197,6 +197,9 @@ Ext4 accepts `0..15032385535` (`0x37fffffff`) seconds, regardless of whether
 and raw 32-bit encoding; that range is not a promise of interoperable ext2
 inode dates beyond 2038. Ext4 source timestamps support signed seconds from
 `-2147483648` through `15032385535`; out-of-range values are rejected.
+Seekable directory, device-table, and archive inputs are checked during
+pre-counting, before opening the output. A valid `-t` override replaces source
+dates, so unnormalized out-of-range source dates do not prevent that import.
 `-t` sets all selected inode timestamps, including ext4 birthtime, to whole
 seconds with zero nanoseconds. Filesystem write/check/creation times include
 their ext4 high bytes when needed.

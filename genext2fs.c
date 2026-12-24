@@ -1923,6 +1923,19 @@ check_inode_seconds(long long seconds)
 				  seconds, EXT4_TIME_MIN, EXT4_TIME_MAX);
 }
 
+/* Match population's effective times during seekable-input pre-counting.
+ * Normalization replaces source values, so rejected source dates must not
+ * prevent a valid -t import. No output has been opened in this pass. */
+static void
+check_source_times(long long ctime, long long mtime, long ctime_nsec, long mtime_nsec)
+{
+	if(!ext4_profile || normalize_time) return;
+	check_inode_seconds(ctime);
+	check_inode_seconds(mtime);
+	if(ctime_nsec < 0 || ctime_nsec > 999999999 || mtime_nsec < 0 || mtime_nsec > 999999999)
+		error_msg_and_die("invalid source timestamp nanoseconds");
+}
+
 /* Decode the low word as signed seconds before deriving the two epoch bits.
  * Avoid relying on implementation-defined unsigned-to-signed conversions. */
 static uint32
@@ -3428,7 +3441,9 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			padding = (TAR_BLOCKSIZE - filesize % TAR_BLOCKSIZE) % TAR_BLOCKSIZE;
 		}
 		mtime = OCTAL_READ(tarhead->mtime);
-		if(ext4_profile) check_inode_seconds(mtime);
+		if(ext4_profile) {
+			if(!normalize_time) check_inode_seconds(mtime);
+		}
 		else mtime = checked_tar_number(mtime, UINT32_MAX, "mtime");
 		ctime = fs_timestamp;
 		uid = checked_tar_number(OCTAL_READ(tarhead->uid), UINT32_MAX, "uid");
@@ -3671,6 +3686,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 		mode = archive_entry_mode(entry);
 		if (stats)
 		{
+			check_source_times(archive_entry_ctime(entry), archive_entry_mtime(entry),
+				archive_entry_ctime_nsec(entry), archive_entry_mtime_nsec(entry));
 			stats_entry(stats, archive_entry_pathname(entry), (mode & S_IFMT) == S_IFDIR);
 			// depending on the archive, the entry size might not
 			// be set in the first place in which case the
@@ -3881,6 +3898,7 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, long long fs_timest
 		perror_msg_and_die("device table status");
 	ctime = fs_timestamp;
 	mtime = st.st_mtime;
+	if(stats) check_source_times(ctime, mtime, 0, stat_mtime_nsec(&st));
 	while(getline(&line, &len, fh) >= 0)
 	{
 		mode = uid = gid = major = minor = 0;
@@ -4103,6 +4121,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 		if(squash_perms)
 			mode &= ~(FM_IRWXG | FM_IRWXO);
 		if(stats) {
+			check_source_times(ctime, mtime, 0, stat_mtime_nsec(&st));
 			stats_entry(stats, name, S_ISDIR(st.st_mode));
 			switch(st.st_mode & S_IFMT)
 			{

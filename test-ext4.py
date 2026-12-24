@@ -240,6 +240,70 @@ def test_uuid():
     assert Path("uuid-untouched").read_bytes() == b"keep UUID destination"
 
 
+def test_source_preflight():
+    Path("preflight-tree").mkdir()
+    Path("preflight-tree/file").write_bytes(b"source time")
+    Path("preflight-table").write_text("/node c 600 0 0 1 3 0 0 -\n")
+    case = 0
+
+    def rejected_before_output(options):
+        nonlocal case
+        case += 1
+        destination = Path(f"preflight-existing-{case}")
+        destination.write_bytes(b"preserve existing image")
+        fresh = Path(f"preflight-new-{case}")
+        for path in (destination, fresh):
+            run(EXE, "-4", "-f", "-m", 0, *options, path, ok=False)
+        assert destination.read_bytes() == b"preserve existing image"
+        assert not fresh.exists()
+        # Valid effective normalized times replace unrepresentable source dates.
+        run(EXE, "-t", 0, "-4", "-m", 0, *options, "preflight-normalized.img")
+        run("e2fsck", "-fn", "preflight-normalized.img")
+
+    for seconds in (-2147483649, 15032385536):
+        with tarfile.open("preflight.tar", "w", format=tarfile.GNU_FORMAT) as archive:
+            entry = tarfile.TarInfo("outside")
+            entry.size, entry.mtime = 1, seconds
+            archive.addfile(entry, io.BytesIO(b"x"))
+        rejected_before_output(["-a", "preflight.tar"])
+        for source, options in ((Path("preflight-tree/file"), ["-d", "preflight-tree"]),
+                                (Path("preflight-table"), ["-D", "preflight-table"])):
+            nanos = seconds * 10**9
+            try:
+                os.utime(source, ns=(nanos, nanos))
+            except (OSError, OverflowError):
+                print("SKIP host source-time boundary: utime unavailable", seconds)
+                continue
+            if source.stat().st_mtime_ns != nanos:
+                print("SKIP host source-time boundary: filesystem clamps", seconds)
+                continue
+            rejected_before_output(options)
+        if LIBARCHIVE:
+            # Test both independently meaningful archive ctime and mtime.
+            for field in ("ctime", "mtime"):
+                with tarfile.open("preflight-pax.tar", "w", format=tarfile.PAX_FORMAT) as archive:
+                    entry = tarfile.TarInfo("outside")
+                    entry.size, entry.mtime = 1, 0
+                    entry.pax_headers = {field: str(seconds)}
+                    archive.addfile(entry, io.BytesIO(b"x"))
+                rejected_before_output(["-a", "preflight-pax.tar"])
+
+    # Device-table source precision uses the same host capability check.
+    desired = 4294967297 * 10**9 + 123456789
+    try:
+        os.utime("preflight-table", ns=(desired, desired))
+        supported = Path("preflight-table").stat().st_mtime_ns == desired
+    except (OSError, OverflowError):
+        supported = False
+    if supported:
+        run(EXE, "-4", "-f", "-m", 0, "-D", "preflight-table", "table-wide.img")
+        times = inode_times(Image("table-wide.img").inode(ino("table-wide.img", "node")))
+        assert times["atime"] == times["mtime"] == (4294967297, 123456789)
+        assert times["ctime"] == times["crtime"] == (0, 0)
+    else:
+        print("SKIP wide device-table time: host filesystem cannot represent it")
+
+
 def test_timestamps(bs):
     maximum = 0x37fffffff
     Path("times/subdir").mkdir(parents=True)
@@ -329,6 +393,20 @@ def test_timestamps(bs):
         run(EXE, "-4", "-B", bs, "-t", maximum, "-m", 0, "-a", "time-pax.tar", "pax-normalized.img")
         times = inode_times(Image("pax-normalized.img").inode(ino("pax-normalized.img", "precise")))
         assert all(value == (maximum, 0) for value in times.values())
+        for seconds, nanos in ((-2147483648, 123456789), (-1, 987654321), (maximum, 999999999)):
+            # libarchive's PAX reader exposes the signed integer seconds and
+            # positive fractional component separately; preserve that API pair.
+            decimal = f"{seconds}.{nanos:09d}"
+            with tarfile.open("boundary-pax.tar", "w", format=tarfile.PAX_FORMAT) as archive:
+                entry = tarfile.TarInfo("boundary")
+                entry.size, entry.mtime = 1, 0
+                entry.pax_headers = {"mtime": decimal, "ctime": decimal}
+                archive.addfile(entry, io.BytesIO(b"x"))
+            run(EXE, "-4", "-B", bs, "-f", "-m", 0, "-a", "boundary-pax.tar", "boundary-pax.img")
+            times = inode_times(Image("boundary-pax.img").inode(ino("boundary-pax.img", "boundary")))
+            assert times["mtime"] == times["atime"] == times["ctime"] == (seconds, nanos)
+            assert times["crtime"] == (0, 0)
+            run("e2fsck", "-fn", "boundary-pax.img")
 
 
 if __name__ == "__main__":
@@ -346,6 +424,7 @@ if __name__ == "__main__":
                     test_timestamps(blocksize)
                 test_group_boundaries()
                 test_uuid()
+                test_source_preflight()
             finally:
                 os.chdir(original)
         print("Ext4 fresh-image interoperability tests passed")

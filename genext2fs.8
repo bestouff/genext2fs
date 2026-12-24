@@ -150,6 +150,9 @@ order of \fB-4\fP and \fB-t\fP. Ext2 retains its existing 0 through 4294967295
 numeric range and raw 32-bit encoding; this does not promise interoperable
 ext2 inode dates beyond 2038. Ext4 source timestamps support -2147483648
 through 15032385535 seconds; out-of-range values are rejected.
+Seekable directory, device-table, and archive sources are checked during
+pre-counting before opening the output. A valid \fB-t\fP override replaces
+source dates and permits unnormalized out-of-range source timestamps.
 Normalization sets selected timestamps, including ext4 birthtime, to whole
 seconds with zero nanoseconds. Filesystem write/check/creation timestamps
 include their ext4 high bytes when needed.
