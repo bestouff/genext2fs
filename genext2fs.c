@@ -625,6 +625,11 @@ is_blk_empty(uint8 *b)
 #define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	0x0002
 #define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
 #define EXT2_FEATURE_INCOMPAT_FILETYPE		0x0002
+#define EXT4_FEATURE_INCOMPAT_EXTENTS             0x0040
+#define EXT4_EXTENTS_FL                          0x00080000
+#define EXT4_EXT_MAGIC                           0xf30a
+#define EXT4_EXT_MAX_DEPTH                       5
+
 #define EXT3_FEATURE_COMPAT_HAS_JOURNAL		0x0004
 #define EXT2_FEATURE_COMPAT_RESIZE_INODE		0x0010
 
@@ -828,11 +833,18 @@ swap_gd(groupdescriptor *gd)
 }
 
 static void
-swap_nod(inode *nod)
+swap_nod(inode *nod, int to_disk)
 {
+	uint8 payload[sizeof(nod->i_block)];
+	uint32 flags = to_disk ? nod->i_flags : swab32(nod->i_flags);
+	if(flags & EXT4_EXTENTS_FL)
+		memcpy(payload, nod->i_block, sizeof(payload));
 #define this nod
 	inode_decl
 #undef this
+	/* Extent roots mix 16- and 32-bit fields and stay disk-endian. */
+	if(flags & EXT4_EXTENTS_FL)
+		memcpy(nod->i_block, payload, sizeof(payload));
 }
 
 static void
@@ -1295,7 +1307,7 @@ inode_freed(cache_link *elem)
 	nod_info *ni = container_of(elem, nod_info, link);
 
 	if (ni->fs->swapit)
-		swap_nod(ni->itab);
+		swap_nod(ni->itab, 1);
 	put_blk(ni->bi);
 	free(ni);
 }
@@ -1341,7 +1353,7 @@ get_nod(filesystem *fs, uint32 nod, nod_info **rni)
 	ni->b = get_blk(fs, gd->bg_inode_table + boffset, &ni->bi);
 	ni->itab = ((inode *) ni->b) + offset;
 	if (fs->swapit)
-		swap_nod(ni->itab);
+		swap_nod(ni->itab, 0);
 	put_gd(gi);
  out:
 	*rni = ni;
@@ -1741,6 +1753,52 @@ print_bm(block b, uint32 max)
 	}
 	if((i-1) % 100)
 		printf("\n");
+}
+
+/* Extent headers, leaves and indices are all 12 bytes. Keep their mixed-width
+ * payload raw little-endian, both in i_block and in the ordinary block cache.
+ * No blkmap cache view may be taken of an external extent node. */
+static uint16
+ext_get16(const uint8 *p)
+{
+	return (uint16)p[0] | (uint16)p[1] << 8;
+}
+
+static uint32
+ext_get32(const uint8 *p)
+{
+	return (uint32)ext_get16(p) | (uint32)ext_get16(p + 2) << 16;
+}
+
+static void
+ext_put16(uint8 *p, uint16 value)
+{
+	p[0] = value;
+	p[1] = value >> 8;
+}
+
+static void
+ext_put32(uint8 *p, uint32 value)
+{
+	ext_put16(p, value);
+	ext_put16(p + 2, value >> 16);
+}
+
+static void
+ext_header(uint8 *p, unsigned capacity, unsigned depth)
+{
+	memset(p, 0, 12);
+	ext_put16(p, EXT4_EXT_MAGIC);
+	ext_put16(p + 4, capacity);
+	ext_put16(p + 6, depth);
+}
+
+static void
+ext_init_inode(inode *node)
+{
+	node->i_flags |= EXT4_EXTENTS_FL;
+	memset(node->i_block, 0, sizeof(node->i_block));
+	ext_header((uint8 *)node->i_block, 4, 0);
 }
 
 // initalize a blockwalker (iterator for blocks list)

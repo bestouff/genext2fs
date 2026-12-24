@@ -14,6 +14,40 @@ static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity)
 
 static const char *replacement_link;
 
+static void
+test_extent_encoding(void)
+{
+	inode node = {0}, original;
+	uint8 *root = (uint8 *)node.i_block;
+	ext_init_inode(&node);
+	ext_put16(root + 2, 2);
+	ext_put32(root + 12, 0);
+	ext_put16(root + 16, 32768);
+	ext_put32(root + 20, 0x123400);
+	ext_put32(root + 24, 32768);
+	ext_put16(root + 28, 1);
+	ext_put32(root + 32, 0x12b400);
+	assert(ext_get16(root + 2) == 2);
+	assert(root[0] == 0x0a && root[1] == 0xf3);
+	assert(root[16] == 0 && root[17] == 0x80); /* initialized 32768 */
+	assert(ext_get16(root + 28) == 1);
+	assert(ext_get32(root + 24) == 32768);
+	original = node;
+	swap_nod(&node, 1);
+	assert(!memcmp(node.i_block, original.i_block, sizeof(node.i_block)));
+	assert(node.i_flags == swab32(EXT4_EXTENTS_FL));
+	swap_nod(&node, 0);
+	assert(!memcmp(&node, &original, sizeof(node)));
+	/* Indirect words still use the legacy scalar conversion. */
+	node.i_flags = 0;
+	node.i_block[0] = 0x12345678;
+	swap_nod(&node, 1);
+	assert(node.i_block[0] == 0x78563412);
+	swap_nod(&node, 0);
+	assert(node.i_block[0] == 0x12345678);
+}
+
+
 static ssize_t
 fixture_readlink(const char *path, char *buffer, size_t capacity)
 {
@@ -225,6 +259,7 @@ main(int argc, char **argv)
 		bad_xattr(!strcmp(argv[1], "truncated-xattr"));
 	}
 	test_xattr_swap();
+	test_extent_encoding();
 	test_finish_swap();
 	test_changed_link();
 	test_sparse_mutation();
