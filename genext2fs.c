@@ -2981,6 +2981,29 @@ calc_file_alloc_blocks(unsigned long long size)
 	const unsigned long long double_blocks = (unsigned long long)ADDR_PER_BLOCK * ADDR_PER_BLOCK;
 	unsigned long long file_blocks = size / BLOCKSIZE + (size % BLOCKSIZE != 0);
 	unsigned long long final_file_blocks;
+	if(ext4_profile) {
+		unsigned long long runs = file_blocks, metadata = 0;
+		unsigned capacity = (BLOCKSIZE - 12) / 12;
+		/* Worst case: one initialized extent per logical block (holes and
+		 * group metadata can split every run). Splits leave one short left
+		 * node at each level, hence the extra node in this recurrence.
+		 * Also budget classic mapping for slow symlinks and the journal. */
+		if(file_blocks > UINT32_MAX) return -1;
+		while(runs > 4) {
+			runs = (runs + capacity - 1) / capacity + 1;
+			metadata += runs;
+		}
+		if(file_blocks > EXT2_IND_BLOCK) {
+			unsigned long long indirect = (file_blocks + ADDR_PER_BLOCK - 1) / ADDR_PER_BLOCK;
+			metadata += indirect;
+			while(indirect > 1) {
+				indirect = (indirect + ADDR_PER_BLOCK - 1) / ADDR_PER_BLOCK;
+				metadata += indirect;
+			}
+		}
+		if(file_blocks + metadata > LONG_MAX) return -1;
+		return file_blocks + metadata;
+	}
 	if(file_blocks > EXT2_IND_BLOCK + ADDR_PER_BLOCK + double_blocks + double_blocks * ADDR_PER_BLOCK)
 		return -1;
 
@@ -4598,6 +4621,8 @@ load_fs(FILE *fh, int swapit, char *fname)
 	if(swapit) swap_sb(&sb);
 	if(sb.s_magic != EXT2_MAGIC_NUMBER || sb.s_log_block_size > 2)
 		error_msg_and_die("not a supported ext2 filesystem");
+	if(sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
+		error_msg_and_die("ext4 starting images are not supported");
 	/* The starting image, not the command-line default, defines its layout. */
 	blocksize = 1024U << sb.s_log_block_size;
 	rewind(fh);
@@ -5223,6 +5248,7 @@ showhelp(void)
 	"  -G, --gid <gid>                  Override the group of created or updated entries.\n"
 	"  -P, --squash-perms                Squash permissions on all files.\n"
 	"  -X, --xattrs                      Copy extended attributes from source files.\n"
+	"  -4, --ext4                        Create a new extent-based ext4 image.\n"
 	"  -F, --filetype                    Store file types in directory entries.\n"
 	"  -j, --journal                     Create an internal ext3 journal.\n"
 	"  -J, --journal-blocks <blocks>     Set journal size (implies -j).\n"
@@ -5344,6 +5370,7 @@ main(int argc, char **argv)
 	  { "squash-perms",	no_argument,		NULL, 'P' },
 	  { "xattrs",		no_argument,		NULL, 'X' },
 	  { "filetype",		no_argument,		NULL, 'F' },
+	  { "ext4",		no_argument,		NULL, '4' },
 	  { "journal",		no_argument,		NULL, 'j' },
 	  { "journal-blocks",	required_argument,	NULL, 'J' },
 	  { "resize-reserve",	required_argument,	NULL, 'R' },
@@ -5355,11 +5382,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:zfqUPXFjhVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:4zfqUPXFjhVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:zfqUPXFjhVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:a:B:b:r:i:N:L:m:o:g:e:t:u:G:J:R:4zfqUPXFjhVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -5460,6 +5487,10 @@ main(int argc, char **argv)
 			case 'F':
 				filetype = 1;
 				break;
+			case '4':
+				ext4_profile = 1;
+				filetype = 1;
+				break;
 			case 'j':
 				journal_requested = 1;
 				break;
@@ -5494,6 +5525,8 @@ main(int argc, char **argv)
 	if(optind > (argc - 1))
 		error_msg_and_die("Not enough arguments. Try --help or else see the man page.");
 	fsout = argv[optind];
+	if(ext4_profile && fsin)
+		error_msg_and_die("--ext4 requires a new image, without -x (no ext4 loading or conversion)");
 
 	if(blocksize != 1024 && blocksize != 2048 && blocksize != 4096)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");

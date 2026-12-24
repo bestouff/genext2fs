@@ -2,7 +2,7 @@
 .\" First parameter, NAME, should be all caps
 .\" Second parameter, SECTION, should be 1-8, maybe w/ subsection
 .\" other parameters are allowed: see man(7), man(1)
-.TH GENEXT2FS 8 "December 23, 2026"
+.TH GENEXT2FS 8 "December 24, 2026"
 .\" Please adjust this date whenever revising the manpage.
 .\"
 .\" Some roff macros, for reference:
@@ -26,6 +26,9 @@ as a normal (non-root) user. It does not require you to mount
 the image file to copy files on it, nor does it require that
 you become the superuser to make device nodes.
 
+Ext2 remains the default. Use \fB-4\fP to create a fresh extent-based ext4
+image; add \fB-j\fP or \fB-J\fP if an internal journal is required.
+
 The filesystem is created either from scratch, or from an already existing
 one if specified by the \fB-x\fP option. Then each \fB-d\fP and \fB-D\fP
 option successively adds a "layer" to the image.
@@ -40,6 +43,20 @@ minimal free inodes.
 If required, free inodes can be added by passing the relevant options.
 The filesystem image size in blocks can be minimised by trial and error.
 .SH OPTIONS
+.TP
+.BI "\-4, \-\-ext4"
+Create a new ext4 image with extent-mapped regular files and directories and
+directory file types enabled. This development profile uses 128-byte inodes
+and 32-byte group descriptors, without metadata checksums. Symlinks, devices,
+the resize inode, and the optional journal retain their existing layouts.
+Extent trees support depth 5 and initialized runs of at most 32768 blocks.
+Holes retain their logical positions without allocated data blocks.
+Existing image-size and special-file limits still apply.
+All input formats and existing creation options remain available. Automatic
+sizing conservatively budgets one extent per logical data block, including
+tree splits and group-boundary fragmentation. Ext4 loading and conversion
+are not supported: this option cannot be combined with \fB-x\fP, and
+\fB-x\fP rejects ext4 images.
 .TP
 .BI "\-x, \-\-starting\-image image"
 Use this image as a starting point.
@@ -149,7 +166,8 @@ directory entries too. Starting images that already use filetype retain it
 without this option. New images omit the feature by default.
 .TP
 .BI "\-j, \-\-journal"
-Create an internal ext3 journal. Select a default of 1024 through 32768
+Create an internal journal (ext3 by default, or ext4 with \fB-4\fP).
+Select a default of 1024 through 32768
 filesystem blocks according to image size. Automatic image sizing includes
 the journal and its indirect blocks. Cannot be combined with \fB-x\fP.
 .TP
@@ -157,7 +175,7 @@ the journal and its indirect blocks. Cannot be combined with \fB-x\fP.
 Create a journal with this many filesystem blocks (implies \fB-j\fP).
 The journal must contain at least 1024 blocks, occupy less than 2 GiB,
 and fit within half the image. Journal blocks are allocated even with \fB-z\fP.
-Clean journaled images can be used with \fB-x\fP; images requiring journal
+Clean legacy journaled images can be used with \fB-x\fP; images requiring journal
 recovery must first be recovered with e2fsck.
 .TP
 .BI "\-R, \-\-resize\-reserve blocks"

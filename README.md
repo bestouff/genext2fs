@@ -15,6 +15,9 @@ DESCRIPTION
 It does not require you to mount the image file to copy files on it, nor
 does it require that you become the superuser to make device nodes.
 
+Ext2 remains the default. Use `-4` to create a fresh extent-based ext4 image;
+add `-j` or `-J` if an internal journal is required.
+
 The filesystem image is created in the file *output-image*. If not
 specified, it is sent to stdout. The `-d` and `-a` options support reading
 from stdin if a single hyphen is given as an argument. Thus, genext2fs
@@ -29,6 +32,23 @@ minimised by trial and error.
 
 OPTIONS
 -------
+
+**-4, --ext4**
+
+Create a new ext4 image with extent-mapped regular files and directories and
+directory file types enabled. This development profile uses 128-byte inodes
+and 32-byte group descriptors, without metadata checksums. Symlinks, devices,
+the resize inode, and the optional journal retain their existing layouts.
+Extent trees grow through depth 5; initialized runs contain at most 32768
+blocks, and holes remain unmapped logical positions. Existing image/block,
+size, ownership, and special-file limits still apply.
+
+All input formats and existing creation options remain available. Automatic
+sizing conservatively budgets one extent per logical data block, including
+tree splits and group-boundary fragmentation; `-z` may leave additional free
+space. No mount is needed to generate the image. Ext4 loading and conversion
+are not supported: `-4` cannot be combined with `-x`, and `-x` rejects ext4
+images.
 
 **-x, --starting-image image**
 
@@ -130,7 +150,7 @@ and ranges from 1 to block-size/4. Automatic sizing includes the reservation.
 
 **-j, --journal** / **-J, --journal-blocks blocks**
 
-Create an ext3 image with an internal journal. `-j` chooses a size;
+Create an internal journal (ext3 by default, or ext4 with `-4`). `-j` chooses a size;
 `-J` specifies it in filesystem blocks. Automatic sizing accounts for
 the journal. At least 1024 journal blocks are required, with a size below
 2 GiB and at most half the image. Journal creation requires a new image;

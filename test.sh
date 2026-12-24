@@ -134,6 +134,7 @@ done
 
 if command -v python3 >/dev/null 2>&1; then
 	python3 "$origin_dir/test-audit.py"
+	python3 "$origin_dir/test-ext4.py"
 else
 	echo "SKIP audit fixtures (python3 not found)"
 fi
