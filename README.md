@@ -19,7 +19,7 @@ Ext2 remains the default. Use `-4` to create a fresh extent-based ext4 image;
 add `-j` or `-J` if an internal journal is required.
 
 The filesystem image is created in the file *output-image*. If not
-specified, it is sent to stdout. The `-d` and `-a` options support reading
+specified, it is sent to stdout. The `-D` and `-a` options support reading
 from stdin if a single hyphen is given as an argument. Thus, genext2fs
 can be used as part of a pipeline without any temporary files.
 
@@ -179,7 +179,8 @@ Create an internal journal (ext3 by default, or ext4 with `-4`). `-j` chooses a 
 `-J` specifies it in filesystem blocks. Automatic sizing accounts for
 the journal. At least 1024 journal blocks are required, with a size below
 2 GiB and at most half the image. Journal creation requires a new image;
-clean journaled images can subsequently be loaded with `-x`.
+compatible clean ext3/legacy journaled images can subsequently be loaded with
+`-x`. Ext4 images remain unsupported as starting images.
 
 **-F, --filetype**
 
