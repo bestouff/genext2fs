@@ -3367,6 +3367,31 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
     block, fifo, or directory does not exist, it will be created.
 */
 
+static char *
+parse_device_number(char *text, unsigned long *value, int base,
+		     const char *field, int lineno, int *present)
+{
+	char *end;
+	unsigned long result;
+
+	while (isspace((unsigned char)*text))
+		text++;
+	if (!*text || (*text == '-' && (!text[1] || isspace((unsigned char)text[1])))) {
+		*present = 0;
+		return text;
+	}
+	if (!isdigit((unsigned char)*text))
+		error_msg_and_die("device table line %d: invalid %s", lineno, field);
+	errno = 0;
+	result = strtoul(text, &end, base);
+	if (errno == ERANGE || result > UINT32_MAX ||
+	    (*end && !isspace((unsigned char)*end)))
+		error_msg_and_die("device table line %d: invalid %s", lineno, field);
+	*value = result;
+	*present = 1;
+	return end;
+}
+
 static void
 add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp, struct stats *stats)
 {
@@ -3406,13 +3431,32 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 			continue;
 		if((c = strchr(line + path_end, '#')))
 			*c = 0;
-		nbargs = sscanf(line + path_end, " %c %lo %lu %lu %lu %lu %lu %lu %lu",
-					&type, &mode, &uid, &gid, &major, &minor,
-					&start, &increment, &count);
-		if(nbargs < 2)
 		{
-			error_msg("device table line %d skipped: bad format for entry '%s'", lineno, path);
-			continue;
+			char *p = line + path_end;
+			unsigned long *fields[] = {&mode, &uid, &gid, &major, &minor,
+						   &start, &increment, &count};
+			const char *names[] = {"mode", "uid", "gid", "major", "minor",
+					       "start", "increment", "count"};
+			int bases[] = {8, 10, 10, 10, 10, 10, 10, 10};
+			int field, present = 0, bad_format = 1;
+			while (isspace((unsigned char)*p))
+				p++;
+			if (*p) {
+				type = *p++;
+				p = parse_device_number(p, fields[0], bases[0],
+							names[0], lineno, &present);
+				bad_format = !present;
+				for (field = 1; field < 8 && !bad_format; field++) {
+					p = parse_device_number(p, fields[field], bases[field],
+								names[field], lineno, &present);
+					if (!present)
+						break;
+				}
+			}
+			if (bad_format) {
+				error_msg("device table line %d skipped: bad format for entry '%s'", lineno, path);
+				continue;
+			}
 		}
 		mode &= FM_IMASK;
 		if (fs && strcmp(path, "/") == 0) {

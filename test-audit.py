@@ -196,6 +196,17 @@ def corrupt_groups():
         generate("-x", "bad.img", "-d", "tree", "out.img", ok=False)
 
 
+def device_number_overflow():
+    for field_text, label in (
+            ("600 4294967296 0 1 3", b"invalid uid"),
+            ("600 0 0 4294967297 3", b"invalid major"),
+            ("600 0 0 1 0 4294967296 1 4294967297", b"invalid start")):
+        Path("devices").write_text("/dev/wide c " + field_text + "\n")
+        generate("-b", 64, "-N", 32, "-m", 0, "-f", "-D", "devices",
+                 "out.img", ok=False, error=label)
+        assert not Path("out.img").exists()
+
+
 def device_read_error():
     # fopen/fstat on a directory succeed on Linux, but getline fails with
     # EISDIR. It must not be reported as a successful empty device table.
@@ -307,7 +318,8 @@ def tar_numeric():
 
 if __name__ == "__main__":
     for test in (sparse_walk, large_file_import, future_timestamp, large_image, geometry, tar_pipe, corrupt_groups, device_read_error,
-                 revision_upgrade, numeric_options, verbose_output, large_tar, tar_numeric):
+                 revision_upgrade, numeric_options, verbose_output, large_tar,
+                 device_number_overflow, tar_numeric):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:
