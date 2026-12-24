@@ -2,6 +2,8 @@
 """Bounded fresh-image ext4 interoperability tests (no mount required)."""
 
 import os
+import io
+import datetime
 from pathlib import Path
 import re
 import shutil
@@ -12,11 +14,12 @@ import tempfile
 
 
 EXE = str(Path("genext2fs").resolve())
+LIBARCHIVE = bool(re.search(r"^#define HAVE_LIBARCHIVE\b", Path("config.h").read_text(), re.M))
 
 
-def run(*args, ok=True):
+def run(*args, ok=True, env=None):
     result = subprocess.run(list(map(str, args)), stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=90)
+                            stderr=subprocess.PIPE, timeout=90, env=env)
     if result.returncode != (0 if ok else 1):
         raise AssertionError((args, result.returncode, result.stdout.decode(),
                               result.stderr.decode()))
@@ -200,6 +203,107 @@ def test_group_boundaries():
         assert Path("groups-readback").read_bytes() == Path("groups/large").read_bytes()
 
 
+def inode_times(record):
+    result = {}
+    for name, low_offset, extra_offset in (("atime", 8, 0x8c), ("ctime", 12, 0x84),
+                                           ("mtime", 16, 0x88), ("crtime", 0x90, 0x94)):
+        low = struct.unpack_from("<i", record, low_offset)[0]
+        extra = struct.unpack_from("<I", record, extra_offset)[0]
+        result[name] = (low + (extra & 3) * 2**32, extra >> 2)
+    return result
+
+
+def test_timestamps(bs):
+    maximum = 0x37fffffff
+    Path("times/subdir").mkdir(parents=True)
+    Path("times/file").write_bytes(b"timestamp fixture")
+    os.symlink("file", "times/link")
+    os.utime("times/file", ns=(4294967297 * 10**9 + 123456789,) * 2)
+    values = (0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, maximum)
+    for i, seconds in enumerate(values):
+        # Format selection must not affect -t validation order; -t also wins
+        # over a later -f, and imported source nanoseconds become zero.
+        options = ["-t", seconds, "-f", "-4"] if i % 2 else ["-4", "-f", "-t", seconds]
+        run(EXE, *options, "-B", bs, "-d", "times", "-d", "times:generated/path",
+            "-D", "devices", "-m", 0, "-J", 1024, "-R", 2, "time.img")
+        run("e2fsck", "-fn", "time.img")
+        disk = Image("time.img")
+        for number in (2, 7, 8, *(ino("time.img", name) for name in
+                                 ("file", "subdir", "link", "device", "fifo", "generated", "generated/path"))):
+            assert all(value == (seconds, 0) for value in inode_times(disk.inode(number)).values())
+        # Inactive reserved records have an initialized extra-size field but
+        # no invented change/access/birth times or adjacent-record damage.
+        for number in (1, 3, 4, 5, 6, 9, 10):
+            assert all(value == (0, 0) for value in inode_times(disk.inode(number)).values())
+        for low_offset, high_offset in ((0x30, 0x274), (0x40, 0x277), (0x108, 0x276)):
+            assert disk.u32(1024 + low_offset) + (disk.data[1024 + high_offset] << 32) == seconds
+        assert disk.data[1024 + 0x275] == 0  # mount time is still unset
+        low = seconds & 0xffffffff
+        signed = low if low < 2**31 else low - 2**32
+        epoch = (seconds - signed) // 2**32
+        stat = debug("time.img", "stat <2>")
+        assert f"0x{low:08x}:{epoch:08x}".encode() in stat
+        # debugfs 1.47.4 renders high-bit low seconds as unsigned when epoch
+        # bits are present (2038 becomes 2174). Check its exact stored words
+        # above; our signed-base decoder checks every boundary independently.
+        if low < 2**31:
+            assert str(datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).year).encode() in stat
+    Path("time-untouched").write_bytes(b"keep timestamp destination")
+    for options in (("-4", "-t", maximum + 1), ("-t", maximum + 1, "-4"),
+                    ("-t", -1, "-4"), ("-t", 0x100000000)):
+        run(EXE, *options, "time-untouched", ok=False)
+        assert Path("time-untouched").read_bytes() == b"keep timestamp destination"
+    env = dict(os.environ, SOURCE_DATE_EPOCH="4294967297")
+    run(EXE, "-4", "-B", bs, "-m", 0, "epoch.img", env=env)
+    assert inode_times(Image("epoch.img").inode(2))["crtime"] == (4294967297, 0)
+    run(EXE, "-4", "-B", bs, "-m", 0, "-f", "epoch.img", env=env)
+    assert inode_times(Image("epoch.img").inode(2))["crtime"] == (0, 0)
+
+    # Host mtime precision is copied; host ctime/atime policy is unchanged.
+    Path("times/negative").touch()
+    os.utime("times/negative", ns=(-10**9 + 987654321,) * 2)
+    run(EXE, "-4", "-B", bs, "-f", "-m", 0, "-d", "times", "-D", "devices", "source-time.img")
+    for name in ("file", "negative", "subdir", "link", "device", "fifo"):
+        source = Path("devices") if name in ("device", "fifo") else Path("times", name)
+        seconds, nanos = divmod(source.lstat().st_mtime_ns, 10**9)
+        times = inode_times(Image("source-time.img").inode(ino("source-time.img", name)))
+        assert times["atime"] == times["mtime"] == (seconds, nanos)
+        assert times["ctime"] == times["crtime"] == (0, 0)
+    run("e2fsck", "-fn", "source-time.img")
+
+    # The built-in reader's GNU seconds must not narrow at UINT32_MAX.
+    archive_times = (("wide", 4294967297), ("negative", -1),
+                     ("maximum", maximum), ("minimum", -2**31))
+    with tarfile.open("time-gnu.tar", "w", format=tarfile.GNU_FORMAT) as archive:
+        for name, seconds in archive_times:
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mtime, entry.mode = 1, seconds, 0o600
+            archive.addfile(entry, io.BytesIO(b"x"))
+    run(EXE, "-4", "-B", bs, "-f", "-m", 0, "-a", "time-gnu.tar", "tar-time.img")
+    for name, seconds in archive_times:
+        times = inode_times(Image("tar-time.img").inode(ino("tar-time.img", name)))
+        assert times["atime"] == times["mtime"] == (seconds, 0)
+        assert times["crtime"] == (0, 0)
+    run("e2fsck", "-fn", "tar-time.img")
+
+    if LIBARCHIVE:
+        with tarfile.open("time-pax.tar", "w", format=tarfile.PAX_FORMAT) as archive:
+            entry = tarfile.TarInfo("precise")
+            entry.size, entry.mode, entry.mtime = 1, 0o600, 4294967297
+            entry.pax_headers = {"mtime": "4294967297.123456789", "ctime": "2200000000.987654321",
+                                 "atime": "100.000000001"}
+            archive.addfile(entry, io.BytesIO(b"x"))
+        run(EXE, "-4", "-B", bs, "-f", "-m", 0, "-a", "time-pax.tar", "pax-time.img")
+        times = inode_times(Image("pax-time.img").inode(ino("pax-time.img", "precise")))
+        assert times["ctime"] == (2200000000, 987654321)
+        assert times["mtime"] == times["atime"] == (4294967297, 123456789)
+        assert times["crtime"] == (0, 0)
+        run("e2fsck", "-fn", "pax-time.img")
+        run(EXE, "-4", "-B", bs, "-t", maximum, "-m", 0, "-a", "time-pax.tar", "pax-normalized.img")
+        times = inode_times(Image("pax-normalized.img").inode(ino("pax-normalized.img", "precise")))
+        assert all(value == (maximum, 0) for value in times.values())
+
+
 if __name__ == "__main__":
     if not all(shutil.which(tool) for tool in ("e2fsck", "dumpe2fs", "debugfs")):
         print("Skipping ext4 interoperability tests: e2fsprogs tools unavailable")
@@ -212,6 +316,7 @@ if __name__ == "__main__":
                     directory.mkdir()
                     os.chdir(directory)
                     test_block_size(blocksize)
+                    test_timestamps(blocksize)
                 test_group_boundaries()
             finally:
                 os.chdir(original)

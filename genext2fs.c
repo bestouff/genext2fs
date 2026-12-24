@@ -222,7 +222,7 @@ typedef unsigned int uint32;
 
 static uint32 blocksize = 1024;
 static int normalize_time = 0;
-static uint32 normalized_time;
+static long long normalized_time;
 static int force_uid = 0, force_gid = 0;
 static uint32 fixed_uid, fixed_gid;
 
@@ -632,6 +632,8 @@ is_blk_empty(uint8 *b)
 #define EXT4_EXT_MAX_DEPTH                       5
 #define EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE       0x0040
 #define EXT4_INODE_SIZE                          256
+#define EXT4_TIME_MIN                            (-2147483647LL - 1)
+#define EXT4_TIME_MAX                            0x37fffffffLL
 
 /* Creation policy only: mapping is always selected by the inode flag. */
 static int ext4_profile;
@@ -690,7 +692,7 @@ struct ext2_xattr_entry {
 	udecl16(i_uid)                 /* User id */ \
 	udecl32(i_size)                /* File/dir size in bytes */ \
 	udecl32(i_atime)               /* Last access time */ \
-	udecl32(i_ctime)               /* Creation time */ \
+	udecl32(i_ctime)               /* Inode change time */ \
 	udecl32(i_mtime)               /* Last modification time */ \
 	udecl32(i_dtime)               /* Deletion time */ \
 	udecl16(i_gid)                 /* Group id */ \
@@ -799,6 +801,7 @@ typedef struct
 	struct hdlinks_s hdlinks;
 
 	int holes;
+	long long timestamp; /* Selected creation time; also the ext4 birthtime. */
 
 	listcache blks;
 	listcache gds;
@@ -1836,6 +1839,79 @@ init_inode_record(filesystem *fs, inode *node)
 }
 
 static void
+check_inode_seconds(long long seconds)
+{
+	if(seconds < EXT4_TIME_MIN || seconds > EXT4_TIME_MAX)
+		error_msg_and_die("inode timestamp %lld outside ext4 range %lld..%lld",
+				  seconds, EXT4_TIME_MIN, EXT4_TIME_MAX);
+}
+
+/* Decode the low word as signed seconds before deriving the two epoch bits.
+ * Avoid relying on implementation-defined unsigned-to-signed conversions. */
+static uint32
+inode_time(filesystem *fs, inode *node, long long seconds, long nanoseconds,
+	   unsigned extra_offset)
+{
+	uint32 low = (uint32)seconds;
+	if(inode_record_size(fs) > sizeof(inode)) {
+		long long base = low >= 0x80000000U ? (long long)low - 0x100000000LL : low;
+		uint32 epoch;
+		check_inode_seconds(seconds);
+		if(nanoseconds < 0 || nanoseconds > 999999999)
+			error_msg_and_die("invalid inode timestamp nanoseconds %ld", nanoseconds);
+		epoch = (seconds - base) / 0x100000000LL;
+		ext_put32((uint8 *)node + extra_offset, (uint32)nanoseconds << 2 | epoch);
+	}
+	return low;
+}
+
+static void
+set_inode_times(filesystem *fs, inode *node, long long ctime, long long mtime)
+{
+	if(normalize_time) ctime = mtime = normalized_time;
+	node->i_atime = inode_time(fs, node, mtime, 0, EXTRA_OFFSET(i_atime_extra));
+	node->i_ctime = inode_time(fs, node, ctime, 0, EXTRA_OFFSET(i_ctime_extra));
+	node->i_mtime = inode_time(fs, node, mtime, 0, EXTRA_OFFSET(i_mtime_extra));
+	if(inode_record_size(fs) > sizeof(inode)) {
+		uint32 birth = inode_time(fs, node, fs->timestamp, 0, EXTRA_OFFSET(i_crtime_extra));
+		ext_put32((uint8 *)node + EXTRA_OFFSET(i_crtime), birth);
+	}
+}
+
+/* Seconds have already been encoded by mknod_fs. Preserve their epoch bits;
+ * atime continues to mirror mtime rather than importing a new atime policy. */
+static void
+set_inode_nanos(filesystem *fs, uint32 nod, long ctime_nsec, long mtime_nsec)
+{
+	nod_info *ni;
+	inode *node;
+	unsigned offsets[] = {EXTRA_OFFSET(i_atime_extra), EXTRA_OFFSET(i_ctime_extra), EXTRA_OFFSET(i_mtime_extra)};
+	long nanos[] = {mtime_nsec, ctime_nsec, mtime_nsec};
+	unsigned i;
+	if(normalize_time || inode_record_size(fs) == sizeof(inode)) return;
+	node = get_nod(fs, nod, &ni);
+	for(i = 0; i < 3; i++) {
+		uint8 *p = (uint8 *)node + offsets[i];
+		if(nanos[i] < 0 || nanos[i] > 999999999)
+			error_msg_and_die("invalid inode timestamp nanoseconds %ld", nanos[i]);
+		ext_put32(p, (uint32)nanos[i] << 2 | (ext_get32(p) & 3));
+	}
+	put_nod(ni);
+}
+
+static long
+stat_mtime_nsec(const struct stat *st)
+{
+#if HAVE_STRUCT_STAT_ST_MTIM_TV_NSEC
+	return st->st_mtim.tv_nsec;
+#elif HAVE_STRUCT_STAT_ST_MTIMESPEC_TV_NSEC
+	return st->st_mtimespec.tv_nsec;
+#else
+	return 0;
+#endif
+}
+
+static void
 ext_check(const uint8 *p)
 {
 	if(ext_get16(p) != EXT4_EXT_MAGIC ||
@@ -2409,13 +2485,13 @@ chmod_fs(filesystem *fs, uint32 nod, uint16 mode, uint32 uid, uint32 gid)
 	node->i_mode = (node->i_mode & ~FM_IMASK) | (mode & FM_IMASK);
 	set_inode_owner(node, uid, gid);
 	if(normalize_time)
-		node->i_atime = node->i_ctime = node->i_mtime = normalized_time;
+		set_inode_times(fs, node, normalized_time, normalized_time);
 	put_nod(ni);
 }
 
 // create a simple inode
 static uint32
-mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint32 uid, uint32 gid, uint32 major, uint32 minor, uint32 ctime, uint32 mtime)
+mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint32 uid, uint32 gid, uint32 major, uint32 minor, long long ctime, long long mtime)
 {
 	uint32 nod;
 	inode *node;
@@ -2461,11 +2537,7 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 		break;
 	}
 	set_inode_owner(node, uid, gid);
-	if(normalize_time)
-		ctime = mtime = normalized_time;
-	node->i_atime = mtime;
-	node->i_ctime = ctime;
-	node->i_mtime = mtime;
+	set_inode_times(fs, node, ctime, mtime);
 	put_nod(ni);
 	return nod;
 }
@@ -2473,14 +2545,14 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 // make a full-fledged directory (i.e. with "." & "..")
 static inline uint32
 mkdir_fs(filesystem *fs, uint32 parent_nod, const char *name, uint32 mode,
-	uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
+	uid_t uid, gid_t gid, long long ctime, long long mtime)
 {
 	return mknod_fs(fs, parent_nod, name, mode|FM_IFDIR, uid, gid, 0, 0, ctime, mtime);
 }
 
 // mkdir -p: create all intermediate directories along a path
 static uint32
-mkdirp_fs(filesystem *fs, uint32 root_nod, const char *path, uint32 fs_timestamp)
+mkdirp_fs(filesystem *fs, uint32 root_nod, const char *path, long long fs_timestamp)
 {
 	char *p, *n, *n2 = xstrdup(path);
 	uint32 nod = root_nod;
@@ -2525,7 +2597,7 @@ swab32_into(uint32 *dst, uint8 *src, size_t n)
 
 // make a symlink
 static uint32
-mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, const uint8 *b, uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
+mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, const uint8 *b, uid_t uid, gid_t gid, long long ctime, long long mtime)
 {
 	uint32 nod = mknod_fs(fs, parent_nod, name, FM_IFLNK | FM_IRWXU | FM_IRWXG | FM_IRWXO, uid, gid, 0, 0, ctime, mtime);
 	nod_info *ni;
@@ -2896,7 +2968,7 @@ off_t la_read(filesystem *fs, inode_pos *ipos, off_t s /* ignored */, void *data
 
 // make a file from a FILE*
 static uint32
-mkfile_fs(filesystem *fs, uint32 parent_nod, const char *name, uint32 mode, file_read_cb read_cb, void *data, off_t size, uid_t uid, gid_t gid, uint32 ctime, uint32 mtime)
+mkfile_fs(filesystem *fs, uint32 parent_nod, const char *name, uint32 mode, file_read_cb read_cb, void *data, off_t size, uid_t uid, gid_t gid, long long ctime, long long mtime)
 {
 	uint32 nod = mknod_fs(fs, parent_nod, name, mode|FM_IFREG, uid, gid, 0, 0, ctime, mtime);
 	nod_info *ni;
@@ -3217,11 +3289,12 @@ tar_skip(FILE *fh, unsigned long long bytes, off_t file_size)
 #endif
 
 static void
-add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
+add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids, int squash_perms, int copy_xattrs, long long fs_timestamp, struct stats *stats)
 {
 #ifndef HAVE_LIBARCHIVE
 	uint32 nod, hlnod, oldnod;
-	uint32 uid, gid, mode, major, minor, ctime, mtime;
+	uint32 uid, gid, mode, major, minor;
+	long long ctime, mtime;
 	char buffer[TAR_BLOCKSIZE];
 	char pathbuf[TAR_FULLFILENAME], *path, *path2 = NULL, *dir, *name;
 	char type;
@@ -3277,7 +3350,9 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 			filesize = (size_t)raw_size;
 			padding = (TAR_BLOCKSIZE - filesize % TAR_BLOCKSIZE) % TAR_BLOCKSIZE;
 		}
-		mtime = checked_tar_number(OCTAL_READ(tarhead->mtime), UINT32_MAX, "mtime");
+		mtime = OCTAL_READ(tarhead->mtime);
+		if(ext4_profile) check_inode_seconds(mtime);
+		else mtime = checked_tar_number(mtime, UINT32_MAX, "mtime");
 		ctime = fs_timestamp;
 		uid = checked_tar_number(OCTAL_READ(tarhead->uid), UINT32_MAX, "uid");
 		gid = checked_tar_number(OCTAL_READ(tarhead->gid), UINT32_MAX, "gid");
@@ -3478,7 +3553,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 	struct archive_entry *entry;
 	char *path2, *path3, *dir, *name, *lnk;
 	unsigned long long filesize;
-	uint32 uid, gid, mode, ctime, mtime;
+	uint32 uid, gid, mode;
+	long long ctime, mtime;
 	locale_t archive_locale;
 	locale_t old_locale;
 	/*
@@ -3625,6 +3701,8 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 						error_msg("ignoring entry %s with mode %d", archive_entry_pathname(entry), mode & S_IFMT);
 					}
 			}
+			if(entry_nod)
+				set_inode_nanos(fs, entry_nod, archive_entry_ctime_nsec(entry), archive_entry_mtime_nsec(entry));
 			// set extended attributes from the archive entry
 			if (entry_nod && copy_xattrs && archive_entry_xattr_count(entry) > 0) {
 				int xcount = archive_entry_xattr_count(entry);
@@ -3709,11 +3787,12 @@ parse_device_number(char *text, unsigned long *value, int base,
 }
 
 static void
-add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp, struct stats *stats)
+add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, long long fs_timestamp, struct stats *stats)
 {
 	unsigned long mode, uid, gid, major, minor;
 	unsigned long start, increment, count;
-	uint32 nod, ctime, mtime;
+	uint32 nod;
+	long long ctime, mtime;
 	char *c, type, *path = NULL, *path2 = NULL, *dir, *name, *line = NULL;
 	size_t len = 0;
 	struct stat st;
@@ -3876,8 +3955,10 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 					oldnod = find_dir(fs, nod, dname);
 					if(oldnod)
 						chmod_fs(fs, oldnod, mode, uid, gid);
-					else
-						mknod_fs(fs, nod, dname, mode, uid, gid, major, minor + (i - start) * increment, ctime, mtime);
+					else {
+						uint32 created = mknod_fs(fs, nod, dname, mode, uid, gid, major, minor + (i - start) * increment, ctime, mtime);
+						set_inode_nanos(fs, created, 0, stat_mtime_nsec(&st));
+					}
 				}
 				free(dname);
 			}
@@ -3886,8 +3967,10 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 				uint32 oldnod = find_dir(fs, nod, name);
 				if(oldnod)
 					chmod_fs(fs, oldnod, mode, uid, gid);
-				else
-					mknod_fs(fs, nod, name, mode, uid, gid, major, minor, ctime, mtime);
+				else {
+					uint32 created = mknod_fs(fs, nod, name, mode, uid, gid, major, minor, ctime, mtime);
+					set_inode_nanos(fs, created, 0, stat_mtime_nsec(&st));
+				}
 			}
 		}
 	}
@@ -3903,10 +3986,11 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, uint32 fs_timestamp
 
 // adds a tree of entries to the filesystem from current dir
 static void
-add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
+add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_perms, int copy_xattrs, long long fs_timestamp, struct stats *stats)
 {
 	uint32 nod;
-	uint32 uid, gid, mode, ctime, mtime;
+	uint32 uid, gid, mode;
+	long long ctime, mtime;
 	const char *name;
 	FILE *fh;
 	struct dirent **dents = NULL;
@@ -4077,6 +4161,7 @@ add2fs_from_dir(filesystem *fs, uint32 this_nod, int squash_uids, int squash_per
 				default:
 					error_msg("ignoring entry %s", name);
 			}
+			if(nod) set_inode_nanos(fs, nod, 0, stat_mtime_nsec(&st));
 			if (save_nod && nod) {
 				if (fs->hdlinks.count == fs->hdlink_cnt) {
 					if ((fs->hdlinks.hdl =
@@ -4254,7 +4339,7 @@ default_journal_blocks(unsigned long blocks)
 }
 
 static void
-create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
+create_journal(filesystem *fs, uint32 blocks, long long timestamp)
 {
 	uint8 *buffer = get_workblk();
 	journal_superblock *journal = (journal_superblock *)buffer;
@@ -4290,7 +4375,7 @@ create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
 	node->i_size = blocks * BLOCKSIZE;
 	node->i_mode = FM_IFREG | 0600;
 	node->i_links_count = 1;
-	node->i_atime = node->i_ctime = node->i_mtime = timestamp;
+	set_inode_times(fs, node, timestamp, timestamp);
 	memcpy(fs->sb->s_jnl_blocks, node->i_block, sizeof(node->i_block));
 	fs->sb->s_jnl_blocks[16] = node->i_size;
 	put_nod(ni);
@@ -4301,7 +4386,7 @@ create_journal(filesystem *fs, uint32 blocks, uint32 timestamp)
 }
 
 static void
-create_resize_inode(filesystem *fs, uint32 timestamp)
+create_resize_inode(filesystem *fs, long long timestamp)
 {
 	uint32 groups = GRP_NBGROUPS(fs);
 	uint32 gdsz = rndup(groups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
@@ -4346,7 +4431,7 @@ create_resize_inode(filesystem *fs, uint32 timestamp)
 	node->i_dir_acl = size >> 32;
 	if(size > 0x7fffffffU)
 		fs->sb->s_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
-	node->i_atime = node->i_ctime = node->i_mtime = timestamp;
+	set_inode_times(fs, node, timestamp, timestamp);
 	put_nod(ni);
 	fs->sb->s_feature_compat |= EXT2_FEATURE_COMPAT_RESIZE_INODE;
 }
@@ -4429,7 +4514,7 @@ calculate_geometry(uint32 blocks, uint32 inodes, uint32 reserved_gdt)
 // initialize an empty filesystem
 static filesystem *
 init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
-	uint32 fs_timestamp, uint32 creator_os, int swapit, char *fname, uint32 resize_blocks)
+	long long fs_timestamp, uint32 creator_os, int swapit, char *fname, uint32 resize_blocks)
 {
 	uint32 i;
 	filesystem *fs;
@@ -4469,6 +4554,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	free_blocks = geometry.free_blocks;
 
 	fs = alloc_fs(swapit, fname, nbblocks, NULL);
+	fs->timestamp = fs_timestamp;
 	fs->sb = calloc(1, SUPERBLOCK_SIZE);
 	if (!fs->sb)
 		error_msg_and_die("error allocating header memory");
@@ -4494,6 +4580,16 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	fs->sb->s_wtime = fs_timestamp;
 	fs->sb->s_magic = EXT2_MAGIC_NUMBER;
 	fs->sb->s_lastcheck = fs_timestamp;
+	if(ext4_profile) {
+		/* ext4 superblock high timestamp bytes, kernel super.html offsets. */
+		uint8 *raw = (uint8 *)fs->sb;
+		if(fs_timestamp < 0 || fs_timestamp > EXT4_TIME_MAX)
+			error_msg_and_die("filesystem timestamp outside supported ext4 range");
+		fs->sb->s_mkfs_time = fs_timestamp;
+		raw[0x274] = (unsigned long long)fs_timestamp >> 32; /* wtime_hi */
+		raw[0x276] = (unsigned long long)fs_timestamp >> 32; /* mkfs_time_hi */
+		raw[0x277] = (unsigned long long)fs_timestamp >> 32; /* lastcheck_hi */
+	}
 	fs->sb->s_creator_os = creator_os;
 
 	// set rev1 fields for sparse_super support
@@ -4608,9 +4704,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 		ext_init_inode(itab0);
 	}
 	set_inode_owner(itab0, 0, 0);
-	itab0->i_ctime = fs_timestamp;
-	itab0->i_mtime = fs_timestamp;
-	itab0->i_atime = fs_timestamp;
+	set_inode_times(fs, itab0, fs_timestamp, fs_timestamp);
 	itab0->i_size = 0;
 	itab0->i_links_count = 2;
 	put_nod(ni);
@@ -5169,7 +5263,7 @@ finish_fs(filesystem *fs)
 }
 
 static void
-populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_uids, int squash_perms, int copy_xattrs, uint32 fs_timestamp, struct stats *stats)
+populate_fs(filesystem *fs, struct fslayer *fslayers, int nlayers, int squash_uids, int squash_perms, int copy_xattrs, long long fs_timestamp, struct stats *stats)
 {
 	int i;
 	for(i = 0; i < nlayers; i++)
@@ -5337,15 +5431,15 @@ lookup_creator_os(const char *name)
         return EXT2_OS_LINUX;
 }
 
-static uint32
-parse_number(const char *value, const char *option, uint32 maximum)
+static unsigned long long
+parse_number(const char *value, const char *option, unsigned long long maximum)
 {
 	char *end;
 	unsigned long long number;
 	errno = 0;
 	number = strtoull(value, &end, 10);
 	if(!isdigit((unsigned char)value[0]) || *end || errno == ERANGE || number > maximum)
-		error_msg_and_die("%s requires an integer from 0 to %lu", option, (unsigned long)maximum);
+		error_msg_and_die("%s requires an integer from 0 to %llu", option, maximum);
 	return number;
 }
 
@@ -5367,7 +5461,8 @@ main(int argc, char **argv)
 	int nbresrvd = -1;
 	double bytes_per_inode = -1;
 	double reserved_frac = -1;
-	uint32 fs_timestamp = 0;
+	long long fs_timestamp = 0;
+	const char *timestamp_option = NULL;
 	int fs_timestamp_set = 0;
 	int creator_os = CREATOR_OS;
 	char * fsout = "-";
@@ -5513,7 +5608,7 @@ main(int argc, char **argv)
 				fs_timestamp_set = 1;
 				break;
 			case 't':
-				normalized_time = parse_number(optarg, "--timestamp", 0xffffffffU);
+				timestamp_option = optarg;
 				normalize_time = 1;
 				break;
 			case 'q':
@@ -5590,6 +5685,7 @@ main(int argc, char **argv)
 	if(nbblocks > INT_MAX)
 		error_msg_and_die("requested image is too large");
 	if(normalize_time) {
+		normalized_time = parse_number(timestamp_option, "--timestamp", ext4_profile ? EXT4_TIME_MAX : 0xffffffffU);
 		fs_timestamp = normalized_time;
 		fs_timestamp_set = 1;
 	}
@@ -5618,9 +5714,11 @@ main(int argc, char **argv)
 		if (source_date_epoch == NULL) {
 			fs_timestamp = time(NULL);
 		} else {
-			fs_timestamp = strtoll(source_date_epoch, NULL, 10);
+			fs_timestamp = ext4_profile ? parse_number(source_date_epoch, "SOURCE_DATE_EPOCH", EXT4_TIME_MAX) :
+				strtoll(source_date_epoch, NULL, 10);
 		}
 	}
+	if(!ext4_profile) fs_timestamp = (uint32)fs_timestamp;
 
 	if(fsin)
 	{

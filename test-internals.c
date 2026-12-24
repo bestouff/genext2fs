@@ -14,6 +14,83 @@ static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity)
 
 static const char *replacement_link;
 
+static long long
+fixture_inode_seconds(uint32 low, uint32 extra)
+{
+	long long base = low & 0x80000000U ? (long long)low - 0x100000000LL : low;
+	return base + (long long)(extra & 3) * 0x100000000LL;
+}
+
+static void
+test_inode_timestamps(void)
+{
+	const long long seconds[] = {EXT4_TIME_MIN, -1, 0, 0x7fffffffLL,
+		0x80000000LL, 0xffffffffLL, 0x100000000LL, 0x17fffffffLL,
+		0x180000000LL, EXT4_TIME_MAX};
+	superblock sb = {0};
+	filesystem fs = {0};
+	union { inode alignment; uint8 bytes[512]; } storage;
+	uint8 *record = storage.bytes, original[256];
+	inode *node = (inode *)record;
+	unsigned i;
+	fs.sb = &sb;
+	sb.s_rev_level = 1;
+	sb.s_inode_size = 256;
+	memset(record, 0xa5, sizeof(storage));
+	init_inode_record(&fs, node);
+	for(i = 0; i < sizeof(seconds) / sizeof(seconds[0]); i++) {
+		uint32 extra;
+		node->i_mtime = inode_time(&fs, node, seconds[i], 999999999, EXTRA_OFFSET(i_mtime_extra));
+		extra = ext_get32(record + EXTRA_OFFSET(i_mtime_extra));
+		assert(extra >> 2 == 999999999);
+		assert(fixture_inode_seconds(node->i_mtime, extra) == seconds[i]);
+		memcpy(original, record, sizeof(original));
+		swap_nod(node, 1);
+		assert(!memcmp(record + 128, original + 128, 128));
+		swap_nod(node, 0);
+		assert(!memcmp(record, original, sizeof(original)));
+	}
+	for(i = 256; i < sizeof(storage); i++) assert(record[i] == 0xa5);
+	fs.timestamp = 0x100000001LL;
+	set_inode_times(&fs, node, EXT4_TIME_MIN, EXT4_TIME_MAX);
+	assert(fixture_inode_seconds(node->i_ctime, ext_get32(record + 0x84)) == EXT4_TIME_MIN);
+	assert(fixture_inode_seconds(node->i_mtime, ext_get32(record + 0x88)) == EXT4_TIME_MAX);
+	assert(fixture_inode_seconds(ext_get32(record + 0x90), ext_get32(record + 0x94)) == fs.timestamp);
+	normalize_time = 1;
+	normalized_time = EXT4_TIME_MAX;
+	set_inode_times(&fs, node, 0, 0);
+	assert(node->i_ctime == 0x7fffffffU && ext_get32(record + 0x84) == 3);
+	normalize_time = 0;
+	normalized_time = 0;
+	/* Legacy seconds still have their original uint32 byte encoding. */
+	sb.s_inode_size = 128;
+	assert(inode_time(&fs, node, 0xffffffffLL, 0, 0x88) == UINT32_MAX);
+}
+
+static void
+test_superblock_timestamps(void)
+{
+	int swap;
+	ext4_profile = 1;
+	for(swap = 0; swap <= 1; swap++) {
+		filesystem *fs = init_fs(256, 32, 0, 0, EXT4_TIME_MAX, 0, swap, "-", 0);
+		superblock original = *fs->sb, disk;
+		const uint8 *raw = (const uint8 *)&original;
+		assert(original.s_wtime == 0x7fffffffU);
+		assert(original.s_mkfs_time == 0x7fffffffU);
+		assert(original.s_lastcheck == 0x7fffffffU);
+		assert(raw[0x274] == 3 && raw[0x276] == 3 && raw[0x277] == 3);
+		finish_fs(fs);
+		assert(!memcmp(fs->sb, &original, sizeof(original)));
+		assert(!fseeko(fs->f, SUPERBLOCK_OFFSET, SEEK_SET));
+		assert(fread(&disk, sizeof(disk), 1, fs->f) == 1);
+		if(swap) swap_sb(&disk);
+		assert(!memcmp(&disk, &original, sizeof(disk)));
+		free_fs(fs);
+	}
+	ext4_profile = 0;
+}
+
 static void
 test_inode_stride(void)
 {
@@ -382,10 +459,20 @@ main(int argc, char **argv)
 			free_blk(fs, bk);
 			abort();
 		}
+		if(!strcmp(argv[1], "inode-time-range")) {
+			check_inode_seconds(EXT4_TIME_MAX + 1);
+			abort();
+		}
+		if(!strcmp(argv[1], "inode-time-negative-range")) {
+			check_inode_seconds(EXT4_TIME_MIN - 1);
+			abort();
+		}
 		bad_xattr(!strcmp(argv[1], "truncated-xattr"));
 	}
 	test_xattr_swap();
 	test_inode_stride();
+	test_inode_timestamps();
+	test_superblock_timestamps();
 	test_extent_encoding();
 	test_extent_length();
 	test_extent_mutation();

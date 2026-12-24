@@ -51,6 +51,10 @@ and 32-byte group descriptors, without metadata checksums. Symlinks, devices,
 the resize inode, and the optional journal retain their existing layouts.
 Ext4 inode records reserve 32 initialized extra bytes (EXTRA_ISIZE); ext2
 records remain 128 bytes. Inode-table sizing uses the selected record stride.
+Ext4 stores extended seconds and available source nanoseconds. Birthtime of
+created entries and active special inodes is the selected filesystem creation
+timestamp with zero nanoseconds, independent of host birthtime support.
+Inactive reserved inodes retain zero times.
 Extent trees support depth 5 and initialized runs of at most 32768 blocks.
 Holes retain their logical positions without allocated data blocks.
 Existing image-size and special-file limits still apply.
@@ -135,6 +139,19 @@ given Unix timestamp, including directory, tar, and device-table input.
 Also set creation timestamps of a new filesystem. Takes precedence over
 \fB-f\fP and SOURCE_DATE_EPOCH. Unlike \fB-f\fP, this normalizes imported mtimes.
 With \fB-x\fP, existing entries that are not updated retain their timestamps.
+Ext4 accepts 0 through 15032385535 (0x37fffffff) seconds, regardless of the
+order of \fB-4\fP and \fB-t\fP. Ext2 retains its existing 0 through 4294967295
+numeric range and raw 32-bit encoding; this does not promise interoperable
+ext2 inode dates beyond 2038. Ext4 source timestamps support -2147483648
+through 15032385535 seconds; out-of-range values are rejected.
+Normalization sets selected timestamps, including ext4 birthtime, to whole
+seconds with zero nanoseconds. Filesystem write/check/creation timestamps
+include their ext4 high bytes when needed.
+Without normalization, atime continues to mirror mtime; directory and device
+table ctime comes from the selected filesystem timestamp, while libarchive
+supplies archive ctime. Ext4 preserves available host mtime nanoseconds and
+libarchive ctime/mtime nanoseconds. Built-in tar timestamps have whole seconds.
+Neither \fB-f\fP nor SOURCE_DATE_EPOCH normalizes imported mtimes.
 .TP
 .BI "\-q, \-\-squash"
 Squash permissions and owners (same as -P -U).

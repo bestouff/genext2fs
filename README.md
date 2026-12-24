@@ -52,6 +52,10 @@ images.
 
 Ext4 inode records reserve 32 initialized extra bytes (`EXTRA_ISIZE`). Ext2
 records remain 128 bytes; inode-table sizing uses the selected format's stride.
+Ext4 stores extended seconds and available source nanoseconds. Birthtime is
+the selected filesystem creation timestamp, with zero nanoseconds, for every
+created file, directory, symlink, device, and active special inode; it does not
+depend on host birthtime support. Inactive reserved inodes retain zero times.
 
 **-x, --starting-image image**
 
@@ -179,6 +183,22 @@ Normalize atime, ctime, and mtime of created or explicitly updated entries
 to a Unix timestamp, for reproducible images regardless of source mtimes.
 Applies to directory, tar, and device-table input, and to new filesystem
 creation timestamps. Overrides `-f` and `SOURCE_DATE_EPOCH`.
+
+Ext4 accepts `0..15032385535` (`0x37fffffff`) seconds, regardless of whether
+`-4` precedes `-t`. Ext2 retains its existing `0..4294967295` numeric range
+and raw 32-bit encoding; that range is not a promise of interoperable ext2
+inode dates beyond 2038. Ext4 source timestamps support signed seconds from
+`-2147483648` through `15032385535`; out-of-range values are rejected.
+`-t` sets all selected inode timestamps, including ext4 birthtime, to whole
+seconds with zero nanoseconds. Filesystem write/check/creation times include
+their ext4 high bytes when needed.
+
+Without `-t`, existing import semantics remain: atime mirrors mtime; directory
+and device-table imports take ctime from the selected filesystem timestamp,
+while libarchive supplies archive ctime. Available mtime nanoseconds from the
+host and ctime/mtime nanoseconds from libarchive are preserved in ext4. The
+built-in tar reader supplies whole seconds. `-f` and `SOURCE_DATE_EPOCH`
+select filesystem/creation time but do not normalize imported mtimes.
 
 **-f, --faketime**
 
