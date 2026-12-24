@@ -3161,7 +3161,7 @@ add2fs_from_tarball(filesystem *fs, uint32 this_nod, FILE * fh, int squash_uids,
 	struct archive *a;
 	struct archive_entry *entry;
 	char *path2, *path3, *dir, *name, *lnk;
-	size_t filesize;
+	unsigned long long filesize;
 	uint32 uid, gid, mode, ctime, mtime;
 	locale_t archive_locale;
 	locale_t old_locale;

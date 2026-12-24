@@ -264,6 +264,18 @@ def verbose_output():
     generate("-x", "invalid.img", "-v", "out.img", ok=False)
 
 
+def large_tar():
+    entry = tarfile.TarInfo("large")
+    entry.size = 1 << 32
+    with open("large.tar", "wb") as output:
+        output.write(entry.tobuf(format=tarfile.USTAR_FORMAT))
+        output.seek(512 + entry.size)
+        output.write(bytes(1024))
+    generate("-b", 64, "-N", 32, "-m", 0, "-f", "-a", "large.tar",
+             "out.img", ok=False)
+    assert not Path("out.img").exists()
+
+
 def tar_numeric():
     def binary(value, width):
         return (value | (1 << (width * 8 - 1))).to_bytes(width, "big")
@@ -295,7 +307,7 @@ def tar_numeric():
 
 if __name__ == "__main__":
     for test in (sparse_walk, large_file_import, future_timestamp, large_image, geometry, tar_pipe, corrupt_groups, device_read_error,
-                 revision_upgrade, numeric_options, verbose_output, tar_numeric):
+                 revision_upgrade, numeric_options, verbose_output, large_tar, tar_numeric):
         print("Testing audit regression:", test.__name__, flush=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="genext2fs-audit-", dir=".") as work:
