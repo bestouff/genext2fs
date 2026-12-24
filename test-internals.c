@@ -589,6 +589,13 @@ main(int argc, char **argv)
 		bad_xattr(!strcmp(argv[1], "truncated-xattr"));
 	}
 	test_xattr_swap();
+	{
+		uint8 uuid[16];
+		const uint8 expected[] = {0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+			0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+		parse_uuid("00112233-4455-6677-8899-AABBCCDDEEFF", uuid);
+		assert(!memcmp(uuid, expected, sizeof(uuid)));
+	}
 	test_inode_stride();
 	test_inode_timestamps();
 	test_superblock_timestamps();

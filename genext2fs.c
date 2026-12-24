@@ -637,6 +637,7 @@ is_blk_empty(uint8 *b)
 
 /* Creation policy only: mapping is always selected by the inode flag. */
 static int ext4_profile;
+static uint8 creation_uuid[16];
 #define EXT3_FEATURE_COMPAT_HAS_JOURNAL		0x0004
 #define EXT2_FEATURE_COMPAT_RESIZE_INODE		0x0010
 
@@ -4591,6 +4592,7 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 		raw[0x277] = (unsigned long long)fs_timestamp >> 32; /* lastcheck_hi */
 	}
 	fs->sb->s_creator_os = creator_os;
+	memcpy(fs->sb->s_uuid, creation_uuid, sizeof(creation_uuid));
 
 	// set rev1 fields for sparse_super support
 	fs->sb->s_rev_level = 1;
@@ -5396,6 +5398,7 @@ showhelp(void)
 	"  -P, --squash-perms                Squash permissions on all files.\n"
 	"  -X, --xattrs                      Copy extended attributes from source files.\n"
 	"  -4, --ext4                        Create a new extent-based ext4 image.\n"
+	"      --uuid <UUID>                 Set the UUID of a new filesystem.\n"
 	"  -F, --filetype                    Store file types in directory entries.\n"
 	"  -j, --journal                     Create an internal ext3 journal.\n"
 	"  -J, --journal-blocks <blocks>     Set journal size (implies -j).\n"
@@ -5443,6 +5446,28 @@ parse_number(const char *value, const char *option, unsigned long long maximum)
 	return number;
 }
 
+static void
+parse_uuid(const char *text, uint8 uuid[16])
+{
+	unsigned i, digit = 0;
+	if(strlen(text) != 36)
+		error_msg_and_die("--uuid requires 8-4-4-4-12 hexadecimal digits");
+	memset(uuid, 0, 16);
+	for(i = 0; i < 36; i++) {
+		unsigned value;
+		if(i == 8 || i == 13 || i == 18 || i == 23) {
+			if(text[i] == '-') continue;
+			error_msg_and_die("--uuid requires 8-4-4-4-12 hexadecimal digits");
+		}
+		if(text[i] >= '0' && text[i] <= '9') value = text[i] - '0';
+		else if(text[i] >= 'a' && text[i] <= 'f') value = text[i] - 'a' + 10;
+		else if(text[i] >= 'A' && text[i] <= 'F') value = text[i] - 'A' + 10;
+		else error_msg_and_die("--uuid requires hexadecimal digits");
+		uuid[digit / 2] |= value << (digit % 2 ? 0 : 4);
+		digit++;
+	}
+}
+
 static int
 inodes_for_ratio(long long blocks, double bytes_per_inode, int minimum)
 {
@@ -5479,6 +5504,7 @@ main(int argc, char **argv)
 	int squash_perms = 0;
 	int copy_xattrs = 0;
 	int filetype = 0;
+	int uuid_requested = 0;
 	int journal_requested = 0;
 	uint32 journal_blocks = 0;
 	uint32 resize_blocks = 0;
@@ -5519,6 +5545,7 @@ main(int argc, char **argv)
 	  { "xattrs",		no_argument,		NULL, 'X' },
 	  { "filetype",		no_argument,		NULL, 'F' },
 	  { "ext4",		no_argument,		NULL, '4' },
+	  { "uuid",             required_argument,      NULL, 256 },
 	  { "journal",		no_argument,		NULL, 'j' },
 	  { "journal-blocks",	required_argument,	NULL, 'J' },
 	  { "resize-reserve",	required_argument,	NULL, 'R' },
@@ -5639,6 +5666,10 @@ main(int argc, char **argv)
 				ext4_profile = 1;
 				filetype = 1;
 				break;
+			case 256:
+				parse_uuid(optarg, creation_uuid);
+				uuid_requested = 1;
+				break;
 			case 'j':
 				journal_requested = 1;
 				break;
@@ -5675,6 +5706,8 @@ main(int argc, char **argv)
 	fsout = argv[optind];
 	if(ext4_profile && fsin)
 		error_msg_and_die("--ext4 requires a new image, without -x (no ext4 loading or conversion)");
+	if(uuid_requested && fsin)
+		error_msg_and_die("--uuid requires a new image, without -x");
 
 	if(blocksize != 1024 && blocksize != 2048 && blocksize != 4096)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");

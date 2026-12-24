@@ -110,6 +110,12 @@ Maximum number of inodes.
 .BI "\-L, \-\-volume\-label name"
 Set the volume label for the filesystem.
 .TP
+.BI "\-\-uuid UUID"
+Set a new ext2 or ext4 filesystem's UUID using 8-4-4-4-12 hexadecimal digits.
+The optional journal uses the same UUID. The default is an all-zero UUID for
+deterministic output. Cannot be combined with \fB-x\fP; \fB-U\fP still means
+squash ownership, not UUID selection.
+.TP
 .BI "\-i, \-\-bytes\-per\-inode ratio"
 Used to calculate the maximum number of inodes from the available blocks.
 The ratio must exceed the inode size (128 bytes for ext2, 256 for ext4). Automatic block

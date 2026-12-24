@@ -110,6 +110,14 @@ if the resulting number of inodes is larger.
 
 Set the volume label for the filesystem.
 
+**--uuid UUID**
+
+Set a new filesystem's UUID using `8-4-4-4-12` hexadecimal digits, for example
+`00112233-4455-6677-8899-aabbccddeeff`. Applies to fresh ext2 or ext4 images
+and their optional journals. The default remains an all-zero UUID for
+deterministic output. Cannot be combined with `-x`; `-U` still means squash
+ownership, not UUID selection.
+
 **-i, --bytes-per-inode ratio**
 
 Used to calculate the minimum number of inodes from the available blocks.

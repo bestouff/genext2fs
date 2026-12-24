@@ -213,6 +213,33 @@ def inode_times(record):
     return result
 
 
+def test_uuid():
+    text = "00112233-4455-6677-8899-aabbccddeeff"
+    expected = bytes.fromhex(text.replace("-", ""))
+    for profile in ([], ["-4"]):
+        options = [*profile, "-B", 1024, "-j", "-f", "--uuid", text]
+        run(EXE, *options, "uuid.img")
+        run("e2fsck", "-fn", "uuid.img")
+        data = Path("uuid.img").read_bytes()
+        assert data[1024 + 0x68:1024 + 0x78] == expected
+        stride = struct.unpack_from("<H", data, 1024 + 88)[0]
+        table = struct.unpack_from("<I", data, 2048 + 8)[0]
+        journal = struct.unpack_from("<I", data, table * 1024 + 7 * stride + 40)[0]
+        assert data[journal * 1024 + 48:journal * 1024 + 64] == expected
+        run(EXE, *options, "uuid-repeat.img")
+        assert data == Path("uuid-repeat.img").read_bytes()
+        run(EXE, *profile, "-B", 1024, "-f", "default-uuid.img")
+        assert Path("default-uuid.img").read_bytes()[1024 + 0x68:1024 + 0x78] == bytes(16)
+    Path("uuid-untouched").write_bytes(b"keep UUID destination")
+    for text in ("", "0" * 32, "g0112233-4455-6677-8899-aabbccddeeff",
+                 "00112233_4455-6677-8899-aabbccddeeff"):
+        run(EXE, "--uuid", text, "uuid-untouched", ok=False)
+        assert Path("uuid-untouched").read_bytes() == b"keep UUID destination"
+    run(EXE, "--uuid", "00112233-4455-6677-8899-aabbccddeeff", "-x", "missing.img",
+        "uuid-untouched", ok=False)
+    assert Path("uuid-untouched").read_bytes() == b"keep UUID destination"
+
+
 def test_timestamps(bs):
     maximum = 0x37fffffff
     Path("times/subdir").mkdir(parents=True)
@@ -318,6 +345,7 @@ if __name__ == "__main__":
                     test_block_size(blocksize)
                     test_timestamps(blocksize)
                 test_group_boundaries()
+                test_uuid()
             finally:
                 os.chdir(original)
         print("Ext4 fresh-image interoperability tests passed")
