@@ -36,7 +36,7 @@ OPTIONS
 **-4, --ext4**
 
 Create a new ext4 image with extent-mapped regular files and directories and
-directory file types enabled. This development profile uses 128-byte inodes
+directory file types enabled. This development profile uses 256-byte inodes
 and 32-byte group descriptors, without metadata checksums. Symlinks, devices,
 the resize inode, and the optional journal retain their existing layouts.
 Extent trees grow through depth 5; initialized runs contain at most 32768
@@ -49,6 +49,9 @@ tree splits and group-boundary fragmentation; `-z` may leave additional free
 space. No mount is needed to generate the image. Ext4 loading and conversion
 are not supported: `-4` cannot be combined with `-x`, and `-x` rejects ext4
 images.
+
+Ext4 inode records reserve 32 initialized extra bytes (`EXTRA_ISIZE`). Ext2
+records remain 128 bytes; inode-table sizing uses the selected format's stride.
 
 **-x, --starting-image image**
 
@@ -110,7 +113,8 @@ Inodes are computed by multiplying the number of blocks (`-b`) by the blocksize
 (`-B`, default 1024) and dividing that by the **ratio** given in this option. If the result
 is larger than the number of required inodes counted from the input or the
 minimum number of inodes from the `-N` option, then the value computed by
-this option is used. The ratio must exceed the 128-byte inode size.
+this option is used. The ratio must exceed the inode size (128 bytes for ext2,
+256 bytes for ext4).
 Automatic sizing includes the inode tables required by this ratio.
 
 **-m, --reserved-percentage N**

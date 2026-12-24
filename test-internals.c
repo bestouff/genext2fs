@@ -15,6 +15,57 @@ static ssize_t fixture_readlink(const char *path, char *buffer, size_t capacity)
 static const char *replacement_link;
 
 static void
+test_inode_stride(void)
+{
+	uint32 saved_blocksize = blocksize;
+	int profile, swap;
+	assert(sizeof(inode) == 128 && sizeof(inode_extra) == 32);
+	assert(EXTRA_OFFSET(i_extra_isize) == 0x80);
+	assert(EXTRA_OFFSET(i_ctime_extra) == 0x84);
+	assert(EXTRA_OFFSET(i_crtime) == 0x90);
+	assert(EXTRA_OFFSET(i_projid) == 0x9c);
+	for(blocksize = 1024; blocksize <= 4096; blocksize *= 2)
+	for(profile = 0; profile <= 1; profile++)
+	for(swap = 0; swap <= 1; swap++) {
+		filesystem *fs;
+		nod_info *first_ni, *next_ni;
+		inode *first, *next;
+		unsigned stride = profile ? 256 : 128;
+		ext4_profile = profile;
+		fs = init_fs(256, 21, 0, 0, 0, 0, swap, "-", 0);
+		assert(inode_record_size(fs) == stride);
+		assert(fs->sb->s_inodes_per_group % 8 == 0);
+		first = get_nod(fs, 11, &first_ni);
+		next = get_nod(fs, 12, &next_ni);
+		assert((uint8 *)next - (uint8 *)first == stride);
+		next->i_uid = 0x1234;
+		if(profile) {
+			ext_put32((uint8 *)next + EXTRA_OFFSET(i_projid), 0x89abcdef);
+			memset((uint8 *)first + sizeof(inode), 0xa5, stride - sizeof(inode));
+		}
+		init_inode_record(fs, first);
+		assert(next->i_uid == 0x1234);
+		if(profile) {
+			assert(ext_get16((uint8 *)first + EXTRA_OFFSET(i_extra_isize)) == 32);
+			assert(ext_get32((uint8 *)next + EXTRA_OFFSET(i_projid)) == 0x89abcdef);
+			assert(((uint8 *)first)[255] == 0);
+		}
+		put_nod(first_ni);
+		put_nod(next_ni);
+		assert(!cache_flush(&fs->inodes));
+		next = get_nod(fs, 12, &next_ni);
+		assert(next->i_uid == 0x1234);
+		if(profile)
+			assert(ext_get32((uint8 *)next + EXTRA_OFFSET(i_projid)) == 0x89abcdef);
+		put_nod(next_ni);
+		finish_fs(fs);
+		free_fs(fs);
+	}
+	ext4_profile = 0;
+	blocksize = saved_blocksize;
+}
+
+static void
 test_extent_encoding(void)
 {
 	inode node = {0}, original;
@@ -334,6 +385,7 @@ main(int argc, char **argv)
 		bad_xattr(!strcmp(argv[1], "truncated-xattr"));
 	}
 	test_xattr_swap();
+	test_inode_stride();
 	test_extent_encoding();
 	test_extent_length();
 	test_extent_mutation();

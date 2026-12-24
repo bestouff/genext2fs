@@ -161,6 +161,7 @@
 #include "cache.h"
 
 #define MIN(a, b) ((a) > (b) ? (b) : (a))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 
 #define FSLAYER_DIR   0
 #define FSLAYER_TABLE 1
@@ -629,6 +630,8 @@ is_blk_empty(uint8 *b)
 #define EXT4_EXTENTS_FL                          0x00080000
 #define EXT4_EXT_MAGIC                           0xf30a
 #define EXT4_EXT_MAX_DEPTH                       5
+#define EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE       0x0040
+#define EXT4_INODE_SIZE                          256
 
 /* Creation policy only: mapping is always selected by the inode flag. */
 static int ext4_profile;
@@ -738,6 +741,14 @@ typedef struct
 	inode_decl
 	uint32 i_reserved2[1];
 } inode;
+
+/* Layout of the initialized extra area, following the fixed 128-byte prefix.
+ * These fields remain little-endian in the backing record, not host scalars. */
+typedef struct {
+	uint16 i_extra_isize, i_checksum_hi;
+	uint32 i_ctime_extra, i_mtime_extra, i_atime_extra;
+	uint32 i_crtime, i_crtime_extra, i_version_hi, i_projid;
+} inode_extra;
 
 typedef struct
 {
@@ -1314,7 +1325,20 @@ inode_freed(cache_link *elem)
 	free(ni);
 }
 
-#define INODES_PER_BLOCK (BLOCKSIZE / sizeof(inode))
+static unsigned
+inode_record_size(filesystem *fs)
+{
+	return fs->sb->s_rev_level ? fs->sb->s_inode_size : EXT2_GOOD_OLD_INODE_SIZE;
+}
+
+static unsigned
+creation_inode_size(void)
+{
+	return ext4_profile ? EXT4_INODE_SIZE : EXT2_GOOD_OLD_INODE_SIZE;
+}
+
+#define INODES_PER_BLOCK(fs) (BLOCKSIZE / inode_record_size(fs))
+#define EXTRA_OFFSET(field) (sizeof(inode) + offsetof(inode_extra, field))
 
 // Return a given inode from a filesystem.  Make sure to call
 // put_nod when you are done with it.
@@ -1345,15 +1369,15 @@ get_nod(filesystem *fs, uint32 nod, nod_info **rni)
 	cache_add(&fs->inodes, &ni->link);
 
 	offset = GRP_IBM_OFFSET(fs,nod) - 1;
-	boffset = offset / INODES_PER_BLOCK;
-	offset %= INODES_PER_BLOCK;
+	boffset = offset / INODES_PER_BLOCK(fs);
+	offset %= INODES_PER_BLOCK(fs);
 	grp = GRP_GROUP_OF_INODE(fs,nod);
 	gd = get_gd(fs, grp, &gi);
 	if(gd->bg_inode_table >= fs->sb->s_blocks_count ||
 	   boffset >= fs->sb->s_blocks_count - gd->bg_inode_table)
 		error_msg_and_die("inode table out of range in group %u", grp);
 	ni->b = get_blk(fs, gd->bg_inode_table + boffset, &ni->bi);
-	ni->itab = ((inode *) ni->b) + offset;
+	ni->itab = (inode *)(ni->b + offset * inode_record_size(fs));
 	if (fs->swapit)
 		swap_nod(ni->itab, 0);
 	put_gd(gi);
@@ -1801,6 +1825,14 @@ ext_init_inode(inode *node)
 	node->i_flags |= EXT4_EXTENTS_FL;
 	memset(node->i_block, 0, sizeof(node->i_block));
 	ext_header((uint8 *)node->i_block, 4, 0);
+}
+
+static void
+init_inode_record(filesystem *fs, inode *node)
+{
+	memset(node, 0, inode_record_size(fs));
+	if(inode_record_size(fs) >= sizeof(inode) + sizeof(inode_extra))
+		ext_put16((uint8 *)node + EXTRA_OFFSET(i_extra_isize), sizeof(inode_extra));
 }
 
 static void
@@ -2395,7 +2427,7 @@ mknod_fs(filesystem *fs, uint32 parent_nod, const char *name, uint16 mode, uint3
 	/* alloc_nod() can hand out an inode that was used in a starting
 	 * image; clear it so stale i_links_count/i_size/i_block[]/i_blocks/
 	 * i_dtime/i_flags/i_file_acl are not inherited. */
-	memset(node, 0, sizeof(*node));
+	init_inode_record(fs, node);
 	node->i_mode = mode;
 	if((fs->sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) &&
 	   ((mode & FM_IFMT) == FM_IFREG || (mode & FM_IFMT) == FM_IFDIR))
@@ -2537,6 +2569,7 @@ mklink_fs(filesystem *fs, uint32 parent_nod, const char *name, size_t size, cons
 static void
 fs_upgrade_rev1(filesystem *fs)
 {
+	if(fs->sb->s_rev_level) return;
 	fs->sb->s_rev_level = 1;
 	fs->sb->s_first_ino = EXT2_GOOD_OLD_FIRST_INO;
 	fs->sb->s_inode_size = EXT2_GOOD_OLD_INODE_SIZE;
@@ -4335,12 +4368,17 @@ try_geometry(uint32 blocks, uint32 inodes, uint32 bpg, uint32 reserved_gdt,
 	unsigned long long gdt, table, overhead, last;
 	uint32 group;
 
-	ipg = (ipg + INODES_PER_BLOCK - 1) / INODES_PER_BLOCK * INODES_PER_BLOCK;
+	/* Inode bitmap lengths are whole bytes, even with four 256-byte
+	 * records per 1 KiB block. Also retain whole inode-table blocks. */
+	{
+		unsigned alignment = MAX(8, BLOCKSIZE / creation_inode_size());
+		ipg = (ipg + alignment - 1) / alignment * alignment;
+	}
 	if(ipg < 16) ipg = 16;
 	if(ipg > 8 * BLOCKSIZE || ipg * groups > UINT32_MAX)
 		return 0;
 	gdt = (groups * sizeof(groupdescriptor) + BLOCKSIZE - 1) / BLOCKSIZE;
-	table = ipg / INODES_PER_BLOCK;
+	table = ipg * creation_inode_size() / BLOCKSIZE;
 	overhead = 2 + table + 1 + gdt + reserved_gdt;
 	if(overhead > bpg)
 		return 0;
@@ -4461,8 +4499,13 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 	// set rev1 fields for sparse_super support
 	fs->sb->s_rev_level = 1;
 	fs->sb->s_first_ino = EXT2_GOOD_OLD_FIRST_INO;
-	fs->sb->s_inode_size = EXT2_GOOD_OLD_INODE_SIZE;
+	fs->sb->s_inode_size = creation_inode_size();
 	fs->sb->s_feature_ro_compat = EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER;
+	if(ext4_profile) {
+		fs->sb->s_feature_ro_compat |= EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE;
+		ext_put16((uint8 *)fs->sb + 0x15c, sizeof(inode_extra));
+		ext_put16((uint8 *)fs->sb + 0x15e, sizeof(inode_extra));
+	}
 	fs->sb->s_reserved_gdt_blocks = resize_blocks;
 
 	set_file_size(fs);
@@ -4539,6 +4582,16 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes,
 				allocate(ibm, j, NULL, BLOCKSIZE * 8);
 		GRP_PUT_GROUP_IBM(bi);
 		put_gd(gi);
+	}
+
+	/* Reserved records are allocated in the bitmap too. Initialize their
+	 * complete chosen stride, including the extra-size policy. */
+	if(ext4_profile) {
+		for(nod = 1; nod < EXT2_FIRST_INO; nod++) {
+			inode *node = get_nod(fs, nod, &ni);
+			init_inode_record(fs, node);
+			put_nod(ni);
+		}
 	}
 
 	// make root inode and directory
@@ -4680,7 +4733,7 @@ load_fs(FILE *fh, int swapit, char *fname)
 	// allocation hint arrays for O(1) amortized block/inode allocation
 	{
 		uint32 nbgroups = GRP_NBGROUPS(fs);
-		uint32 group, table_blocks = (fs->sb->s_inodes_per_group + INODES_PER_BLOCK - 1) / INODES_PER_BLOCK;
+		uint32 group, table_blocks = (fs->sb->s_inodes_per_group + INODES_PER_BLOCK(fs) - 1) / INODES_PER_BLOCK(fs);
 		uint32 gdt_blocks = (nbgroups - 1) / GDS_PER_BLOCK + 1;
 		if(gdt_blocks > fs->sb->s_blocks_count - GDS_START)
 			error_msg_and_die("group descriptor table exceeds starting image");
@@ -5016,7 +5069,7 @@ print_fs(filesystem *fs)
 	     fs->sb->s_blocks_per_group, fs->sb->s_frags_per_group,
 	     fs->sb->s_inodes_per_group);
 	printf("Size of inode table: %d blocks\n",
-		(int)(fs->sb->s_inodes_per_group * sizeof(inode) / BLOCKSIZE));
+		(int)(fs->sb->s_inodes_per_group * inode_record_size(fs) / BLOCKSIZE));
 	for (i = 0; i < GRP_NBGROUPS(fs); i++) {
 		printf("Group No: %u\n", i+1);
 		gd = get_gd(fs, i, &gi);
@@ -5532,8 +5585,8 @@ main(int argc, char **argv)
 		error_msg_and_die("Valid block sizes: 1024, 2048 or 4096.");
 	if(creator_os < 0)
 		error_msg_and_die("Creator OS unknown.");
-	if(bytes_per_inode != -1 && !(bytes_per_inode > sizeof(inode) && bytes_per_inode <= (double)LLONG_MAX))
-		error_msg_and_die("bytes per inode must be finite and greater than %lu", (unsigned long)sizeof(inode));
+	if(bytes_per_inode != -1 && !(bytes_per_inode > creation_inode_size() && bytes_per_inode <= (double)LLONG_MAX))
+		error_msg_and_die("bytes per inode must be finite and greater than %u", creation_inode_size());
 	if(nbblocks > INT_MAX)
 		error_msg_and_die("requested image is too large");
 	if(normalize_time) {
@@ -5666,11 +5719,11 @@ main(int argc, char **argv)
 				}
 				if(!nbgroups) nbgroups = 1;
 				nbinodes_per_group = rndup(((unsigned long long)nbinodes + nbgroups - 1) / nbgroups,
-							   (BLOCKSIZE / sizeof(inode)));
+							   MAX(8, BLOCKSIZE / creation_inode_size()));
 				if(nbinodes_per_group < 16)
 					nbinodes_per_group = 16;
 				gdsz = rndup(nbgroups * sizeof(groupdescriptor), BLOCKSIZE) / BLOCKSIZE;
-				itblsz = nbinodes_per_group * sizeof(inode) / BLOCKSIZE;
+				itblsz = nbinodes_per_group * creation_inode_size() / BLOCKSIZE;
 
 				{
 					unsigned long long total_overhead = 0, required;

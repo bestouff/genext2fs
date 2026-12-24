@@ -35,6 +35,10 @@ class Image:
         self.bs = 1024 << self.u32(1024 + 24)
         self.ipg = self.u32(1024 + 40)
         self.stride = struct.unpack_from("<H", self.data, 1024 + 88)[0]
+        assert self.stride == 256
+        assert self.ipg % 8 == 0
+        assert self.u32(1024 + 100) & 0x40  # EXTRA_ISIZE
+        assert struct.unpack_from("<HH", self.data, 1024 + 0x15c) == (32, 32)
         assert self.u32(1024 + 96) == 0x42  # FILETYPE | EXTENTS only
 
     def u32(self, offset):
@@ -44,7 +48,10 @@ class Image:
         group, index = divmod(number - 1, self.ipg)
         gd = (2 if self.bs == 1024 else 1) * self.bs + group * 32
         offset = self.u32(gd + 8) * self.bs + index * self.stride
-        return self.data[offset:offset + self.stride]
+        record = self.data[offset:offset + self.stride]
+        assert struct.unpack_from("<H", record, 128)[0] == 32
+        assert record[160:] == bytes(96)
+        return record
 
     def tree(self, root):
         magic, count, capacity, depth, generation = struct.unpack_from("<HHHHI", root)
@@ -158,6 +165,13 @@ def test_block_size(bs):
     run(EXE, "-4", "-B", bs, "-j", "-m", 0, "-f", "default-journal.img")
     run("e2fsck", "-fn", "default-journal.img")
     assert b"has_journal" in run("dumpe2fs", "-h", "default-journal.img")
+    for inodes in (17, 9001):
+        run(EXE, "-4", "-B", bs, "-N", inodes, "-m", 0, "-f", "inode-geometry.img")
+        run("e2fsck", "-fn", "inode-geometry.img")
+        disk = Image("inode-geometry.img")
+        assert disk.u32(1024) >= inodes
+        for number in range(1, 11):
+            disk.inode(number)
     # Loading remains deliberately separate from creation. Rejections must
     # preserve the destination, including when -x's input does not exist.
     Path("untouched").write_bytes(b"keep me")

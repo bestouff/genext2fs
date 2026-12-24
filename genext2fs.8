@@ -46,9 +46,11 @@ The filesystem image size in blocks can be minimised by trial and error.
 .TP
 .BI "\-4, \-\-ext4"
 Create a new ext4 image with extent-mapped regular files and directories and
-directory file types enabled. This development profile uses 128-byte inodes
+directory file types enabled. This development profile uses 256-byte inodes
 and 32-byte group descriptors, without metadata checksums. Symlinks, devices,
 the resize inode, and the optional journal retain their existing layouts.
+Ext4 inode records reserve 32 initialized extra bytes (EXTRA_ISIZE); ext2
+records remain 128 bytes. Inode-table sizing uses the selected record stride.
 Extent trees support depth 5 and initialized runs of at most 32768 blocks.
 Holes retain their logical positions without allocated data blocks.
 Existing image-size and special-file limits still apply.
@@ -106,7 +108,7 @@ Set the volume label for the filesystem.
 .TP
 .BI "\-i, \-\-bytes\-per\-inode ratio"
 Used to calculate the maximum number of inodes from the available blocks.
-The ratio must be greater than the 128-byte inode size. Automatic block
+The ratio must exceed the inode size (128 bytes for ext2, 256 for ext4). Automatic block
 sizing includes the inode tables required by this ratio.
 .TP
 .BI "\-m, \-\-reserved\-percentage N"
