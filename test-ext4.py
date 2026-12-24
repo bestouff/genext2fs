@@ -413,6 +413,58 @@ def test_source_preflight():
         print("SKIP wide device-table time: host filesystem cannot represent it")
 
 
+def test_unused_table_times():
+    table = Path("unused-time-table")
+    root = "/ d 710 12 34 0 0 0 0 -\n"
+    cases = (("blank", "", None), ("comments", "\n  # ignored comment\n\t\n", None),
+             ("bad-format", "/ignored\n", None), ("bad-type", "/ignored q 600\n", None),
+             ("dot", "/. d 700\n/.. d 700\n", None),
+             ("empty-ranges", "/node c 600 0 0 1 3 5 1 5\n/node c 600 0 0 1 3 6 1 5\n", None),
+             ("ignored-root", "/ c 600 0 0 1 3 0 0 -\n", None),
+             ("root", root, 16), ("repeated-root", root * 8, 24))
+    for seconds in (-2147483649, 15032385536):
+        table.write_text("")
+        desired = seconds * 10**9
+        try:
+            os.utime(table, ns=(desired, desired))
+        except (OSError, OverflowError):
+            print("SKIP unused device-table timestamp: utime unavailable", seconds)
+            continue
+        if table.stat().st_mtime_ns != desired:
+            print("SKIP unused device-table timestamp: filesystem clamps", seconds)
+            continue
+        for name, contents, inodes in cases:
+            table.write_text(contents)
+            os.utime(table, ns=(desired, desired))
+            run(EXE, "-4", "-f", "-m", 0, "-D", table, "unused-time.img")
+            run("e2fsck", "-fn", "unused-time.img")
+            disk = Image("unused-time.img")
+            record = disk.inode(2)
+            assert disk.u32(1024) - disk.u32(1024 + 16) == 10
+            assert all(value == (0, 0) for value in inode_times(record).values())
+            if inodes:
+                assert struct.unpack_from("<HH", record)[0] == 0x4000 | 0o710
+                assert struct.unpack_from("<H", record, 2)[0] == 12
+                assert struct.unpack_from("<H", record, 24)[0] == 34
+                # Preserve historical stats accounting even for root rows.
+                assert disk.u32(1024) == inodes
+            else:
+                assert struct.unpack_from("<H", record)[0] == 0x4000 | 0o755
+        # A genuine creating entry still requires the source timestamp and
+        # must fail before either truncating a destination or creating one.
+        table.write_text("/created c 600 0 0 1 3 0 0 -\n")
+        os.utime(table, ns=(desired, desired))
+        target = Path(f"creating-table-{seconds}.img")
+        absent = Path(f"creating-table-new-{seconds}.img")
+        target.write_bytes(b"keep existing destination")
+        for output in (target, absent):
+            run(EXE, "-4", "-f", "-m", 0, "-D", table, output, ok=False)
+        assert target.read_bytes() == b"keep existing destination" and not absent.exists()
+        run(EXE, "-4", "-t", 0, "-m", 0, "-D", table, target)
+        run("e2fsck", "-fn", target)
+        assert inode_times(Image(target).inode(ino(target, "created")))["mtime"] == (0, 0)
+
+
 def test_timestamps(bs):
     maximum = 0x37fffffff
     Path("times/subdir").mkdir(parents=True)
@@ -546,6 +598,7 @@ if __name__ == "__main__":
                 test_group_boundaries()
                 test_uuid()
                 test_source_preflight()
+                test_unused_table_times()
             finally:
                 os.chdir(original)
         print("Ext4 fresh-image interoperability tests passed")

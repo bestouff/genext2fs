@@ -3890,7 +3890,7 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, long long fs_timest
 	char *c, type, *path = NULL, *path2 = NULL, *dir, *name, *line = NULL;
 	size_t len = 0;
 	struct stat st;
-	int nbargs, path_end, lineno = 0;
+	int nbargs, path_end, root_entry, lineno = 0;
 	nod_info *ni;
 	inode *pnode;
 
@@ -3898,7 +3898,6 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, long long fs_timest
 		perror_msg_and_die("device table status");
 	ctime = fs_timestamp;
 	mtime = st.st_mtime;
-	if(stats) check_source_times(ctime, mtime, 0, stat_mtime_nsec(&st));
 	while(getline(&line, &len, fh) >= 0)
 	{
 		mode = uid = gid = major = minor = 0;
@@ -3949,7 +3948,8 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, long long fs_timest
 			}
 		}
 		mode &= FM_IMASK;
-		if (fs && strcmp(path, "/") == 0) {
+		root_entry = !strcmp(path, "/");
+		if (fs && root_entry) {
 			// if the entry modifies the root node, don't call
 			// basename and dirname but chmod the root node
 			// directly
@@ -4015,6 +4015,12 @@ add2fs_from_file(filesystem *fs, uint32 this_nod, FILE * fh, long long fs_timest
 				continue;
 		}
 		if(stats) {
+			/* Only effective, potentially creating entries use spec mtime.
+			 * Keep existing counting (including root entries) unchanged.
+			 * Directory packing stats do not reliably identify all existing
+			 * nodes, so other chmod-only cases remain conservative. */
+			if(!root_entry && (!count || start < count))
+				check_source_times(ctime, mtime, 0, stat_mtime_nsec(&st));
 			if(count > 0) {
 				if(count > start) {
 					unsigned long i;
