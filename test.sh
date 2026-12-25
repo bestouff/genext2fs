@@ -133,6 +133,7 @@ for tool in e2fsck debugfs dumpe2fs; do
 done
 
 if command -v python3 >/dev/null 2>&1; then
+	python3 "$origin_dir/test-timestamps.py"
 	python3 "$origin_dir/test-audit.py"
 else
 	echo "SKIP audit fixtures (python3 not found)"
