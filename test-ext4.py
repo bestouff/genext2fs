@@ -3,7 +3,6 @@
 
 import os
 import io
-import datetime
 from pathlib import Path
 import re
 import shutil
@@ -11,6 +10,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+from test_timestamp_support import set_host_timestamp
 
 
 EXE = str(Path("genext2fs").resolve())
@@ -378,13 +378,7 @@ def test_source_preflight():
         for source, options in ((Path("preflight-tree/file"), ["-d", "preflight-tree"]),
                                 (Path("preflight-table"), ["-D", "preflight-table"])):
             nanos = seconds * 10**9
-            try:
-                os.utime(source, ns=(nanos, nanos))
-            except (OSError, OverflowError):
-                print("SKIP host source-time boundary: utime unavailable", seconds)
-                continue
-            if source.stat().st_mtime_ns != nanos:
-                print("SKIP host source-time boundary: filesystem clamps", seconds)
+            if not set_host_timestamp(source, nanos, f"host source-time boundary {source}"):
                 continue
             rejected_before_output(options)
         if LIBARCHIVE:
@@ -399,18 +393,11 @@ def test_source_preflight():
 
     # Device-table source precision uses the same host capability check.
     desired = 4294967297 * 10**9 + 123456789
-    try:
-        os.utime("preflight-table", ns=(desired, desired))
-        supported = Path("preflight-table").stat().st_mtime_ns == desired
-    except (OSError, OverflowError):
-        supported = False
-    if supported:
+    if set_host_timestamp("preflight-table", desired, "wide device-table host import"):
         run(EXE, "-4", "-f", "-m", 0, "-D", "preflight-table", "table-wide.img")
         times = inode_times(Image("table-wide.img").inode(ino("table-wide.img", "node")))
         assert times["atime"] == times["mtime"] == (4294967297, 123456789)
         assert times["ctime"] == times["crtime"] == (0, 0)
-    else:
-        print("SKIP wide device-table time: host filesystem cannot represent it")
 
 
 def test_unused_table_times():
@@ -425,17 +412,12 @@ def test_unused_table_times():
     for seconds in (-2147483649, 15032385536):
         table.write_text("")
         desired = seconds * 10**9
-        try:
-            os.utime(table, ns=(desired, desired))
-        except (OSError, OverflowError):
-            print("SKIP unused device-table timestamp: utime unavailable", seconds)
-            continue
-        if table.stat().st_mtime_ns != desired:
-            print("SKIP unused device-table timestamp: filesystem clamps", seconds)
+        if not set_host_timestamp(table, desired, "unused device-table timestamp"):
             continue
         for name, contents, inodes in cases:
             table.write_text(contents)
-            os.utime(table, ns=(desired, desired))
+            if not set_host_timestamp(table, desired, f"unused device-table timestamp ({name})"):
+                continue
             run(EXE, "-4", "-f", "-m", 0, "-D", table, "unused-time.img")
             run("e2fsck", "-fn", "unused-time.img")
             disk = Image("unused-time.img")
@@ -453,7 +435,8 @@ def test_unused_table_times():
         # A genuine creating entry still requires the source timestamp and
         # must fail before either truncating a destination or creating one.
         table.write_text("/created c 600 0 0 1 3 0 0 -\n")
-        os.utime(table, ns=(desired, desired))
+        if not set_host_timestamp(table, desired, "creating device-table timestamp"):
+            continue
         target = Path(f"creating-table-{seconds}.img")
         absent = Path(f"creating-table-new-{seconds}.img")
         target.write_bytes(b"keep existing destination")
@@ -470,7 +453,12 @@ def test_timestamps(bs):
     Path("times/subdir").mkdir(parents=True)
     Path("times/file").write_bytes(b"timestamp fixture")
     os.symlink("file", "times/link")
-    os.utime("times/file", ns=(4294967297 * 10**9 + 123456789,) * 2)
+    if not set_host_timestamp("times/file", 4294967297 * 10**9 + 123456789,
+                              "ext4 wide host import"):
+        # Normalization still runs on hosts without wide time_t or dates.
+        # A rounded subsecond fixture is also sufficient to test -t's zeros.
+        set_host_timestamp("times/file", 1234567890 * 10**9 + 123456789,
+                           "normalization source nanoseconds")
     values = (0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, maximum)
     for i, seconds in enumerate(values):
         # Format selection must not affect -t validation order; -t also wins
@@ -495,11 +483,9 @@ def test_timestamps(bs):
         epoch = (seconds - signed) // 2**32
         stat = debug("time.img", "stat <2>")
         assert f"0x{low:08x}:{epoch:08x}".encode() in stat
-        # debugfs 1.47.4 renders high-bit low seconds as unsigned when epoch
-        # bits are present (2038 becomes 2174). Check its exact stored words
-        # above; our signed-base decoder checks every boundary independently.
-        if low < 2**31:
-            assert str(datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).year).encode() in stat
+        # Calendar formatting depends on Python/debugfs time_t width and has
+        # varied between debugfs versions. Stored words and the signed-base
+        # decoder above verify every boundary without host calendar routines.
     Path("time-untouched").write_bytes(b"keep timestamp destination")
     for options in (("-4", "-t", maximum + 1), ("-t", maximum + 1, "-4"),
                     ("-t", -1, "-4"), ("-t", 0x100000000)):
@@ -513,9 +499,13 @@ def test_timestamps(bs):
 
     # Host mtime precision is copied; host ctime/atime policy is unchanged.
     Path("times/negative").touch()
-    os.utime("times/negative", ns=(-10**9 + 987654321,) * 2)
+    negative_supported = set_host_timestamp("times/negative", -10**9 + 987654321,
+                                            "negative nanosecond host import")
     run(EXE, "-4", "-B", bs, "-f", "-m", 0, "-d", "times", "-D", "devices", "source-time.img")
-    for name in ("file", "negative", "subdir", "link", "device", "fifo"):
+    source_names = ["file", "subdir", "link", "device", "fifo"]
+    if negative_supported:
+        source_names.append("negative")
+    for name in source_names:
         source = Path("devices") if name in ("device", "fifo") else Path("times", name)
         seconds, nanos = divmod(source.lstat().st_mtime_ns, 10**9)
         times = inode_times(Image("source-time.img").inode(ino("source-time.img", name)))

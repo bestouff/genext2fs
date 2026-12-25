@@ -10,6 +10,7 @@ import tempfile
 import tarfile
 import shutil
 import re
+from test_timestamp_support import set_host_timestamp
 
 
 EXE = str(Path("genext2fs").resolve())
@@ -105,7 +106,8 @@ def future_timestamp():
     Path("tree").mkdir()
     future = Path("tree/future")
     future.write_text("future data\n")
-    os.utime(future, (0x80000000, 0x80000000))
+    if not set_host_timestamp(future, 0x80000000 * 10**9, "ext2 future host import"):
+        return
     generate("-b", 64, "-N", 32, "-m", 0, "-f",
              "-d", "tree", "out.img")
     stat = debug("out.img", "stat /future")
